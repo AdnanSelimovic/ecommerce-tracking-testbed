@@ -1,0 +1,309 @@
+<?php
+
+namespace App\Research;
+
+use App\Models\ExperimentRun;
+use App\Models\ServerTrackingDispatch;
+use Illuminate\Support\Str;
+
+/** Reconcile one position against persisted evidence. Never export arbitrary provider text. */
+final class ComparativeEvidence
+{
+    public array $errors = [];
+    public array $incomplete = [];
+    public array $warnings = [];
+    public array $events = [];
+    public array $attempts = [];
+
+    private const LIFECYCLES = ['finished', 'response_received_aborted', 'failed', 'blocked_by_client', 'pending_at_cutoff'];
+    private const OUTCOMES = ['endpoint_accepted', 'http_error', 'connection_error', 'provider_rejected', 'invalid_payload', 'processing'];
+
+    public function __construct(private array $identity, private array $slot) {}
+
+    public function inspect(?ExperimentRun $run, array $dispatches, ?array $artifact): array
+    {
+        $spec = ComparativeProtocol::spec();
+        $ground = $run?->groundTruthEvents->sortBy('id')->values() ?? collect();
+        $obs = $run?->browserTrackingObservations->sortBy('id')->values() ?? collect();
+        $ids = $ground->pluck('event_id', 'id');
+        $completed = ($this->slot['status'] ?? null) === 'completed';
+        $browser = $this->slot['browser'] ?? [];
+        $server = $this->slot['server'] ?? [];
+        $audit = $browser['audit'] ?? [];
+        $traffic = $audit['traffic'] ?? [];
+        $provider = $this->identity['provider'];
+        $augmented = $this->identity['tracking_mode'] === 'server_augmented';
+        $controlled = $this->identity['blocking_mode'] === 'controlled';
+        $network = $obs->where('layer', 'network');
+        $transports = $network->where('resource_kind', 'event_transport');
+        $unmatched = $transports->whereNull('ground_truth_event_id');
+        $blocked = $network->where('outcome', 'blocked_by_client');
+        $names = $ground->map(fn ($e) => $e->getRawOriginal('event_name'))->all();
+        $status = $run?->getRawOriginal('status');
+        if (! $completed || $status !== 'completed') {
+            $this->incomplete[] = 'unfinished_session';
+        }
+        if ($completed && $status !== 'completed') {
+            $this->errors[] = 'completion_mismatch';
+        }
+        if ($names !== array_slice(array_keys($spec['events']), 0, count($names))
+            || ($completed && $names !== array_keys($spec['events']))) {
+            $this->errors[] = 'canonical_sequence';
+        }
+        if ($completed && (($browser['issues'] ?? null) !== [] || ($audit['page_checks'] ?? null) !== count($spec['events'])
+            || ($audit['routed_documents'] ?? 0) < count($spec['events'])
+            || ($audit['routed_tracker'] ?? null) !== $network->count()
+            || ($traffic['tracker'] ?? 0) !== $network->count() || ($audit['policy_errors'] ?? -1) !== 0
+            || ($audit['bad_config'] ?? -1) !== 0 || ! empty($traffic['wrong_config']))) {
+            $this->errors[] = 'browser_apparatus';
+        }
+        if (! empty($traffic['foreign']) || $obs->contains(fn ($o) => $o->provider !== $provider)
+            || ($provider !== 'meta' && (! empty($traffic['meta_sdk_diagnostic']) || ! empty($traffic['meta_config'])))) {
+            $this->errors[] = 'foreign_browser_provider';
+        }
+        if ($network->contains(fn ($o) => $controlled
+            ? $o->outcome !== 'blocked_by_client' || ($o->metadata['policy_decision'] ?? null) !== 'block' || $o->response_status !== null
+            : $o->outcome === 'blocked_by_client')) {
+            $this->errors[] = 'routing_policy';
+        }
+        if ($obs->contains(fn ($o) => $o->ground_truth_event_id !== null && ! $ids->has($o->ground_truth_event_id))
+            || $obs->contains(fn ($o) => ! in_array($o->layer, ['js_invocation', 'network'], true)
+                || ! in_array($o->resource_kind, ['event_transport', 'script'], true))) {
+            $this->errors[] = 'browser_relationship';
+        }
+        if ($network->contains(fn ($o) => ! in_array($o->outcome, self::LIFECYCLES, true))) {
+            $this->warnings[] = 'unrecognized_lifecycle';
+        }
+        if ($network->contains(fn ($o) => ($o->response_status !== null && ($o->response_status < 100 || $o->response_status > 599))
+            || ($o->outcome === 'response_received_aborted' && $o->response_status === null))) {
+            $this->errors[] = 'response_lifecycle';
+        }
+        foreach (['meta_sdk_diagnostic', 'unexpected'] as $key) {
+            if (! empty($traffic[$key])) {
+                $this->warnings[] = $key;
+            }
+        }
+        if (! empty($audit['page_errors'])) $this->warnings[] = 'page_errors';
+        if ($controlled && ! $network->count()) $this->warnings[] = 'no_blocking_opportunity';
+        if ($unmatched->count()) $this->warnings[] = 'unmatched_transport';
+        if ($network->contains('outcome', 'pending_at_cutoff')) $this->warnings[] = 'pending_at_cutoff';
+        if ($artifact !== null) {
+            if (count($artifact) !== $obs->count()) $this->errors[] = 'artifact_count';
+            foreach ($obs as $i => $o) {
+                $a = $artifact[$i] ?? [];
+                foreach (['layer', 'provider', 'resource_kind', 'provider_event_name', 'response_status',
+                    'outcome', 'correlation_method', 'request_fingerprint'] as $field) {
+                    if (($a[$field] ?? null) !== $o->$field) $this->errors[] = 'artifact_observation';
+                }
+                if (($a['ground_truth_event_id'] ?? null) !== $ids->get($o->ground_truth_event_id)
+                    || ($a['metadata']['destination_matches'] ?? null) !== ($o->metadata['destination_matches'] ?? null)) {
+                    $this->errors[] = 'artifact_identity';
+                }
+            }
+        }
+
+        $byEvent = collect($dispatches)->groupBy('ground_truth_event_id');
+        foreach ($dispatches as $d) {
+            if ($d->provider !== $provider || ! $ids->has($d->ground_truth_event_id) || ! $augmented) {
+                $this->errors[] = 'dispatch_relationship';
+            }
+        }
+        if ($augmented && count($dispatches) !== $ground->count()) {
+            $this->incomplete[] = 'missing_dispatch';
+            if ($completed) $this->errors[] = 'dispatch_count';
+        }
+        if (! empty($server['remaining_jobs'])) $this->incomplete[] = 'outstanding_jobs';
+        if ($completed && (($server['remaining_jobs'] ?? null) !== 0 || ! empty($server['issue'])
+            || count($server['dispatches'] ?? []) !== count($dispatches)
+            || count($browser['events'] ?? []) !== $ground->count()
+            || ($browser['unmatched'] ?? null) !== $unmatched->count())) {
+            $this->errors[] = 'manifest_totals';
+        }
+
+        $productIds = [];
+        foreach ($ground as $i => $event) {
+            $name = $names[$i];
+            $items = $event->payload['items'] ?? [];
+            $productIds[] = $event->product_id ?? $items[0]['product_id'] ?? null;
+            if ($event->quantity !== $spec['fixed']['quantity'] || $event->currency !== $spec['fixed']['currency']
+                || $event->value_minor !== $spec['fixed']['value_minor']
+                || ($event->product_id === null && (count($items) !== 1 || ($items[0]['quantity'] ?? null) !== 1))
+                || (isset($event->payload['product_slug']) && $event->payload['product_slug'] !== $spec['fixed']['product_slug'])) {
+                $this->errors[] = 'product_configuration';
+            }
+            if (! Str::isUuid($event->event_id) || ! isset($spec['events'][$name])) {
+                $this->errors[] = 'event_identity';
+                continue;
+            }
+            $mapped = $provider === 'meta' ? $spec['events'][$name] : $name;
+            $key = $this->identity + ['event_id' => $event->event_id, 'event_name' => $name, 'provider_event_name' => $mapped];
+            $calls = $obs->where('ground_truth_event_id', $event->id)->where('layer', 'js_invocation')
+                ->where('resource_kind', 'event_transport')->where('provider', $provider)->where('provider_event_name', $mapped);
+            $requests = $transports->where('ground_truth_event_id', $event->id)->values();
+            $verified = $requests->filter(fn ($o) => $o->provider === $provider && $o->provider_event_name === $mapped
+                && $o->correlation_method === 'embedded_event_uuid' && ($o->metadata['destination_matches'] ?? null) === true);
+            $qualified = $verified->filter(fn ($o) => in_array($o->outcome, ['finished', 'response_received_aborted'], true)
+                && $o->response_status >= 200 && $o->response_status < 300);
+            $b = $qualified->isNotEmpty();
+            $strict = $qualified->contains('outcome', 'finished');
+            $snapshot = ['event_id' => $event->event_id, 'event_name' => $name, 'invocations' => $calls->count(),
+                'correlated' => $requests->count(), 'qualifying' => $qualified->count(), 'response' => $b, 'strict' => $strict];
+            if ($completed && ($browser['events'][$i] ?? null) !== $snapshot) $this->errors[] = 'browser_snapshot';
+            if ($verified->count() !== $requests->count()) $this->warnings[] = 'transport_identity';
+            if ($calls->count() !== 1) $this->warnings[] = 'invocation_count';
+            if ($requests->count() > 1) $this->warnings[] = 'duplicate_transport';
+
+            $group = $byEvent->get($event->id, collect());
+            if ($group->count() > 1) $this->errors[] = 'duplicate_dispatch';
+            $dispatch = $group->first();
+            $delivery = $this->delivery($key, $dispatch, $completed ? ($server['dispatches'][$i] ?? []) : null);
+            $s = $delivery['server_acknowledged'] === true;
+            $evidence = $requests->map(fn ($o) => $this->transport($o, $mapped))->all();
+            $single = count($evidence) === 1 ? $evidence[0] : null;
+            $this->events[] = $key + [
+                'occurred_at' => $event->occurred_at?->toISOString(), 'invocation_count' => $calls->count(),
+                'transport_count' => count($evidence), 'duplicate_count' => max(0, count($evidence) - 1),
+                'exact_uuid_count' => $requests->where('correlation_method', 'embedded_event_uuid')->count(),
+                'verified_destination_count' => $requests->filter(fn ($o) => ($o->metadata['destination_matches'] ?? null) === true)->count(),
+                'qualifying_count' => $qualified->count(), 'browser_transports' => $evidence,
+                'browser_http_status' => $single['http_status'] ?? null, 'browser_outcome' => $single['outcome'] ?? null,
+                'destination_matches' => $single['destination_matches'] ?? null,
+                'browser_response' => $b, 'strict_completion' => $strict,
+                'controlled_block_count' => $requests->where('outcome', 'blocked_by_client')->count(),
+                'server_expected' => $augmented, 'combined' => $b || $s, 'server_only' => $s && ! $b, 'overlap' => $b && $s,
+            ] + $delivery;
+        }
+        if ($productIds && (count(array_unique($productIds)) !== 1 || ! $productIds[0])) $this->errors[] = 'product_identity';
+
+        $messages = array_filter(array_column($this->attempts, 'message_count'), 'is_int');
+        if (array_sum($messages)) $this->warnings[] = 'provider_advisory';
+        $coverage = ComparativeMetrics::coverage($this->events);
+        if ($coverage['browser_missing_count'] && ! $controlled) $this->warnings[] = 'unblocked_response_gap';
+
+        return $coverage + ComparativeMetrics::timing($this->attempts) + [
+            'run_status' => in_array($status, ['pending','running','completed','failed','cancelled'], true) ? $status : null,
+            'started_at' => $run?->started_at?->toISOString(), 'finished_at' => $run?->finished_at?->toISOString(),
+            'invocation_count' => $obs->where('layer', 'js_invocation')->where('resource_kind', 'event_transport')->count(),
+            'controlled_block_count' => $blocked->count(), 'loader_block_count' => $blocked->where('resource_kind', 'script')->count(),
+            'unmatched_count' => $unmatched->count(), 'unmatched_transports' => $unmatched->map(fn ($o) => $this->transport($o, null))->values()->all(),
+            'duplicate_count' => array_sum(array_column($this->events, 'duplicate_count')),
+            'server_dispatch_count' => count($dispatches), 'attempt_count' => count($this->attempts),
+            'retry_count' => array_sum(array_column($this->events, 'retry_count')),
+            'failed_attempt_count' => count(array_filter($this->attempts, fn ($a) => $a['acknowledged'] === false)),
+            'failed_dispatch_count' => count(array_filter($this->events, fn ($e) => $e['server_status'] === 'failed')),
+            'message_count_observations' => count($messages), 'provider_message_count' => $messages ? array_sum($messages) : null,
+            'sdk_diagnostic_count' => $audit ? (int) ($traffic['meta_sdk_diagnostic'] ?? 0) : null,
+            'unexpected_request_count' => $audit ? (int) ($traffic['unexpected'] ?? 0) : null,
+        ];
+    }
+
+    private function transport($row, ?string $name): array
+    {
+        $destination = $row->metadata['destination_matches'] ?? null;
+
+        return [
+            'outcome' => in_array($row->outcome, self::LIFECYCLES, true) ? $row->outcome : 'unknown',
+            'http_status' => $row->response_status, 'duration_ms' => $row->duration_ms,
+            'exact_uuid' => $row->correlation_method === 'embedded_event_uuid',
+            'name_matches' => $name === null ? null : $row->provider_event_name === $name,
+            'destination_matches' => is_bool($destination) ? $destination : null,
+        ];
+    }
+
+    private function delivery(array $key, ?ServerTrackingDispatch $d, ?array $snapshot): array
+    {
+        $status = $d?->getRawOriginal('status');
+        $history = $d?->attempts->sortBy('attempt_number')->values() ?? collect();
+        $wait = $d?->first_attempted_at ? $d->first_attempted_at->timestamp - $d->queued_at->timestamp : null;
+        $meta = $key['provider'] === 'meta';
+        $messages = $latencies = $records = [];
+        $accepted = null;
+        $previous = null;
+        foreach ($history as $i => $a) {
+            $outcome = in_array($a->outcome, self::OUTCOMES, true) ? $a->outcome : 'unknown';
+            $received = $a->response_payload['events_received'] ?? null;
+            $message = $a->response_payload['message_count'] ?? null;
+            if ($message !== null && (! is_int($message) || $message < 0)) {
+                $this->errors[] = 'message_count';
+                $message = null;
+            }
+            if ($message !== null) $messages[] = $message;
+            if ($a->latency_ms !== null) $latencies[] = $a->latency_ms;
+            $success = $a->http_status >= 200 && $a->http_status < 300
+                && (! $meta || ($received === 1 && ! isset($a->response_payload['error'])));
+            if (($outcome === 'endpoint_accepted') !== $success || $outcome === 'unknown'
+                || $a->attempt_number !== $i + 1 || $wait < 0 || ($i === 0 && $a->started_at != $d->first_attempted_at)
+                || ($a->finished_at && $a->finished_at < $a->started_at)
+                || ($i && (! in_array($previous->outcome, ['http_error', 'connection_error'], true)
+                    || ! $previous->finished_at || $previous->finished_at > $a->started_at))) {
+                $this->errors[] = 'attempt_history';
+            }
+            if ($outcome === 'processing' || ! $a->finished_at) $this->incomplete[] = 'unfinished_attempt';
+            if ($outcome === 'invalid_payload') $this->errors[] = 'invalid_payload';
+            $accepted = $outcome === 'processing' ? null : ($success && $outcome === 'endpoint_accepted');
+            $records[] = [
+                'number' => $a->attempt_number, 'started_at' => $a->started_at->toISOString(),
+                'finished_at' => $a->finished_at?->toISOString(), 'latency_ms' => $a->latency_ms,
+                'http_status' => $a->http_status, 'outcome' => $outcome,
+                'events_received' => is_int($received) ? $received : null, 'message_count' => $message,
+            ];
+            $this->attempts[] = $key + [
+                'attempt_number' => $a->attempt_number, 'attempt_outcome' => $outcome,
+                'started_at' => $a->started_at->toISOString(), 'finished_at' => $a->finished_at?->toISOString(),
+                'http_status' => $a->http_status, 'latency_ms' => $a->latency_ms,
+                'queue_wait_seconds' => $i === 0 ? $wait : null, 'acknowledged' => $accepted,
+                'message_count' => $message, 'events_received' => is_int($received) ? $received : null,
+                'failure_category' => $accepted === false ? $outcome : null,
+            ];
+            $previous = $a;
+        }
+        $retries = max(0, count($records) - 1);
+        if ($d) {
+            if (! in_array($status, ['endpoint_accepted', 'failed'], true) || ! $records
+                || (in_array($previous?->outcome, ['connection_error', 'http_error'], true)
+                    && count($records) < ComparativeProtocol::spec()['fixed']['max_attempts'])) {
+                $this->incomplete[] = 'unresolved_dispatch';
+                $accepted = null;
+            }
+            if ($d->attempt_count !== count($records) || count($records) > ComparativeProtocol::spec()['fixed']['max_attempts']
+                || ($status === 'endpoint_accepted') !== ($accepted === true)
+                || ($previous?->http_status !== null && $d->last_http_status !== $previous->http_status)) {
+                $this->errors[] = 'dispatch_history';
+            }
+            if ($previous?->http_status !== null && $meta) {
+                foreach (['events_received', 'message_count'] as $field) {
+                    if (($d->response_payload[$field] ?? null) !== ($previous->response_payload[$field] ?? null)) {
+                        $this->errors[] = 'response_history';
+                    }
+                }
+            }
+            $payload = $d->request_payload;
+            if ($payload) {
+                $sent = $meta ? ($payload['data'][0] ?? []) : ($payload['events'][0] ?? []);
+                $uuid = $meta ? ($sent['event_id'] ?? null) : ($sent['params']['testbed_event_id'] ?? null);
+                $name = $meta ? ($sent['event_name'] ?? null) : ($sent['name'] ?? null);
+                if ($uuid !== $key['event_id'] || $name !== $key['provider_event_name']) $this->errors[] = 'server_identity';
+                if (! $meta && (($sent['params']['testbed_run_id'] ?? null) !== $key['run_id']
+                    || ($sent['params']['tracking_channel'] ?? null) !== 'server')) $this->errors[] = 'server_run_identity';
+                if ($meta && array_intersect(['fbp', 'fbc'], array_keys($sent['user_data'] ?? []))) $this->errors[] = 'cookie_policy';
+            }
+            if ($meta && array_intersect(['fbp', 'fbc'], array_keys($d->request_context ?? []))) $this->errors[] = 'cookie_policy';
+            $summary = [
+                'event_id' => $key['event_id'], 'provider' => $d->provider, 'status' => $status,
+                'acknowledged' => $status === 'endpoint_accepted', 'queued_at' => $d->queued_at->toISOString(),
+                'queue_wait_seconds' => $wait, 'retry_count' => $retries, 'attempts' => $records,
+            ];
+            if ($snapshot !== null && $snapshot !== $summary) $this->errors[] = 'server_snapshot';
+        }
+
+        return [
+            'server_status' => in_array($status, ['pending','processing','failed','endpoint_accepted'], true) ? $status : null,
+            'server_http_status' => $previous?->http_status,
+            'server_acknowledged' => $d && $d->provider === $key['provider'] && $this->identity['tracking_mode'] === 'server_augmented' ? $accepted : null,
+            'attempt_count' => $d ? count($records) : null, 'retry_count' => $d ? $retries : null,
+            'queue_wait_seconds' => $wait, 'last_attempt_ms' => $previous?->latency_ms,
+            'total_attempt_ms' => $latencies ? array_sum($latencies) : null,
+            'provider_message_count' => $messages ? array_sum($messages) : null,
+        ];
+    }
+}

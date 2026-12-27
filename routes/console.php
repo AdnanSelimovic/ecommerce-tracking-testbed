@@ -5,11 +5,24 @@ use App\Models\ExperimentRun;
 use App\Models\ServerTrackingDispatch;
 use App\Models\BrowserTrackingObservation;
 use App\Research\ComparativeProtocol;
+use App\Research\ComparativeExporter;
 use App\Research\ComparativeWorker;
 use App\Tracking\Ga4ServerPayloadFactory;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
+
+Artisan::command('research:export-comparative {batch}', function (string $batch, ComparativeExporter $exporter): int {
+    try {
+        $report = $exporter->export($batch);
+    } catch (Throwable) {
+        $this->error('Export refused. Check the batch identity, lock, manifest, database and existing export directory.');
+        return self::FAILURE;
+    }
+    $this->line(json_encode($report, JSON_THROW_ON_ERROR));
+
+    return $report['valid'] ? self::SUCCESS : self::FAILURE;
+})->purpose('Export and validate persisted comparative evidence without initiating delivery');
 
 Artisan::command('research:comparative-check {batch}', function (string $batch): int {
     try {

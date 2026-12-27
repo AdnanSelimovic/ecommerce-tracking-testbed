@@ -1,0 +1,289 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\BrowserTrackingObservation;
+use App\Models\ExperimentRun;
+use App\Models\Product;
+use App\Models\ServerTrackingDispatch;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
+use Symfony\Component\Process\Process;
+use Tests\TestCase;
+
+class ComparativeExporterTest extends TestCase
+{
+    private string $temp;
+    private string $dir;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        Queue::fake();
+        Http::fake();
+        $this->temp = sys_get_temp_dir().'/comparative-export-'.bin2hex(random_bytes(10));
+        $this->app->useStoragePath($this->temp);
+        $this->dir = storage_path('app/research/collections/fixture');
+    }
+
+    protected function tearDown(): void
+    {
+        try {
+            Http::assertNothingSent();
+            Queue::assertNothingPushed();
+            if (isset($this->temp) && is_dir($this->temp)) File::deleteDirectory($this->temp);
+        } finally {
+            parent::tearDown();
+        }
+    }
+
+    private function fixture(string $mode = 'pilot', int $positions = 8, string $variant = 'default'): void
+    {
+        (new Process(['node', base_path('tests/Fixtures/comparative.mjs'), $this->dir,
+            $mode, (string) $positions, $variant]))->mustRun();
+        $m = json_decode(file_get_contents($this->dir.'/manifest.json'), true);
+        $fixed = $m['fixed_conditions'];
+        $product = Product::factory()->create(['slug' => $fixed['product_slug'], 'price_minor' => 12900]);
+        foreach (array_slice($m['runs'], 0, $positions) as $slot) {
+            $run = ExperimentRun::create([
+                'run_id' => $slot['run_id'], 'status' => 'completed',
+                'started_at' => '2026-01-01 00:00:00', 'finished_at' => '2026-01-01 00:00:40',
+                'browser' => 'chromium', 'browser_version' => $fixed['chromium_version'],
+                'tracking_mode' => $slot['tracking_mode'], 'blocking_mode' => $slot['blocking_mode'],
+                'privacy_mode' => 'standard', 'consent_mode' => 'full',
+                'metadata' => $fixed + Arr::only($m, ['git_commit','git_dirty','configuration','node_version','collection_role','experiment_family'])
+                    + Arr::only($slot, ['condition_label','replication_index','schedule_position','provider'])
+                    + ['collection_batch_id' => 'fixture', 'private' => 'SENSITIVE-METADATA'],
+            ]);
+            $ids = [];
+            foreach ($slot['browser']['events'] as $e) {
+                $ids[$e['event_id']] = $run->groundTruthEvents()->create([
+                    'event_id' => $e['event_id'], 'event_name' => $e['event_name'], 'product_id' => $product->id,
+                    'quantity' => 1, 'currency' => 'EUR', 'value_minor' => 12900, 'occurred_at' => '2026-01-01 00:00:00',
+                ])->id;
+            }
+            $obs = json_decode(file_get_contents($this->dir.'/'.$slot['run_id'].'/browser-observations.json'), true);
+            foreach ($obs as $o) {
+                $o['ground_truth_event_id'] = $ids[$o['ground_truth_event_id'] ?? ''] ?? null;
+                $run->browserTrackingObservations()->create($o + ['observed_at' => now(), 'failure_text' => 'SENSITIVE-URL']);
+            }
+            foreach ($slot['server']['dispatches'] as $d) {
+                $last = Arr::last($d['attempts']);
+                $dispatch = ServerTrackingDispatch::create([
+                    'experiment_run_id' => $run->id, 'ground_truth_event_id' => $ids[$d['event_id']],
+                    'provider' => $d['provider'], 'status' => $d['status'], 'target_id' => 'SENSITIVE-DESTINATION',
+                    'queued_at' => $d['queued_at'], 'first_attempted_at' => $d['attempts'][0]['started_at'] ?? null,
+                    'attempt_count' => count($d['attempts']), 'last_http_status' => $last['http_status'] ?? null,
+                    'response_payload' => $last ? Arr::only($last, ['events_received','message_count']) : null,
+                    'request_context' => ['client_user_agent' => 'SENSITIVE-UA', 'client_ip_address' => '::1'],
+                    'last_error_message' => 'SENSITIVE-ERROR',
+                ]);
+                foreach ($d['attempts'] as $a) {
+                    $dispatch->attempts()->create(Arr::only($a, ['started_at','finished_at','latency_ms','http_status','outcome']) + [
+                        'attempt_number' => $a['number'], 'error_message' => 'SENSITIVE-ATTEMPT',
+                        'response_payload' => Arr::only($a, ['events_received','message_count']) + ['messages' => ['SENSITIVE-RAW']],
+                    ]);
+                }
+            }
+        }
+    }
+
+    private function export(int $expected = 0): array
+    {
+        $exit = Artisan::call('research:export-comparative', ['batch' => 'fixture']);
+        $this->assertSame($expected, $exit, Artisan::output());
+        return json_decode(file_get_contents($this->dir.'/export/dataset.json'), true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    public function test_pilot_uuid_union_retry_latency_diagnostics_and_deterministic_safe_files(): void
+    {
+        $this->fixture();
+        $before = DB::table('experiment_runs')->get()->toJson();
+        $data = $this->export();
+        $this->assertTrue($data['validation']['valid']);
+        $this->assertFalse($data['validation']['final_research_evidence']);
+        $this->assertCount(8, $data['runs']);
+        $this->assertCount(32, $data['events']);
+        $this->assertCount(17, $data['attempts']);
+        $this->assertSame(16, $data['validation']['dispatch_count']);
+        $b = $data['conditions'][1];
+        $this->assertSame(0.75, $b['browser_coverage']);
+        $this->assertSame(0.5, $b['strict_coverage']);
+        $this->assertSame(0.25, $b['browser_loss']);
+        $this->assertSame(0.75, $b['server_acceptance']);
+        $this->assertEquals(1, $b['combined_coverage']);
+        $this->assertSame(1, $b['server_only_count']);
+        $this->assertSame(0.25, $b['recovery_rate']);
+        $this->assertEquals(1, $b['missing_recovered_rate']);
+        $this->assertSame(2, $b['overlap_count']);
+        $this->assertSame(1, $b['duplicate_count']);
+        $this->assertSame(1, $b['retry_count']);
+        $this->assertSame(2, $b['failed_attempt_count']);
+        $this->assertSame(1, $b['failed_dispatch_count']);
+        $this->assertSame(5, $b['http_ms_n']);
+        $this->assertEquals(30, $b['http_ms_mean']);
+        $this->assertEquals(30, $b['http_ms_median']);
+        $this->assertSame(4, $b['queue_seconds_n']);
+        $this->assertSame(27.5, $b['queue_seconds_mean']);
+        $this->assertSame('response_received_aborted', $data['events'][4]['browser_transports'][0]['outcome']);
+        $this->assertNull($data['attempts'][2]['queue_wait_seconds']);
+        $this->assertSame('http_error', $data['attempts'][1]['failure_category']);
+        $this->assertSame([], $data['events'][7]['browser_transports']);
+        $this->assertTrue($data['events'][7]['server_only']);
+        $this->assertNull($data['conditions'][0]['server_acceptance']);
+        $this->assertNull($data['conditions'][0]['missing_recovered_rate']);
+        $this->assertNull($data['conditions'][0]['session_browser_coverage_sample_sd']);
+        $this->assertSame(1, $data['conditions'][5]['sdk_diagnostic_count']);
+        $this->assertSame(4, $data['conditions'][5]['provider_message_count']);
+        $this->assertSame(1, $data['conditions'][5]['unmatched_count']);
+        $this->assertSame(4, $data['conditions'][7]['controlled_block_count']);
+        $this->assertEquals(100, $data['conditions'][7]['tracking_mode_combined_coverage_delta_pp']);
+        $this->assertEquals(-100, $data['conditions'][2]['blocking_mode_browser_coverage_delta_pp']);
+        $this->assertSame('B', $data['conditions'][5]['provider_reference']);
+        $files = File::files($this->dir.'/export');
+        $this->assertCount(7, $files);
+        foreach ($files as $file) {
+            $text = file_get_contents($file->getPathname());
+            $this->assertStringNotContainsString('SENSITIVE-', $text);
+            $this->assertStringNotContainsString('::1', $text);
+            $this->assertStringNotContainsString('client_user_agent', $text);
+            if ($file->getExtension() === 'csv') {
+                $this->assertSame(count($data[$file->getBasename('.csv')]) + 1, substr_count($text, "\n"));
+            }
+        }
+        $this->assertSame($data, $this->export());
+        $this->assertSame($before, DB::table('experiment_runs')->get()->toJson());
+    }
+
+    public function test_complete_final_uses_sessions_for_variation_and_full_precision(): void
+    {
+        $this->fixture('final', 80);
+        $data = $this->export();
+        $this->assertTrue($data['validation']['final_research_evidence']);
+        $this->assertSame(80, $data['validation']['included_sessions']);
+        $this->assertCount(320, $data['events']);
+        $this->assertSame(160, $data['validation']['dispatch_count']);
+        foreach ($data['conditions'] as $row) {
+            $this->assertTrue($row['complete']);
+            $this->assertSame(10, $row['session_combined_coverage_n']);
+            $this->assertSame(40, $row['ground_truth_count']);
+        }
+        $a = $data['conditions'][0];
+        $this->assertSame(9, $a['session_combined_coverage_complete']);
+        $this->assertSame(0.975, $a['session_combined_coverage_mean']);
+        $this->assertSame(0.75, $a['session_combined_coverage_min']);
+        $this->assertEqualsWithDelta(sqrt(0.00625), $a['session_combined_coverage_sample_sd'], 1e-14);
+        $this->assertStringContainsString(json_encode($a['session_combined_coverage_sample_sd']),
+            file_get_contents($this->dir.'/export/conditions.csv'));
+    }
+
+    public function test_partial_batch_retains_attempted_position_and_all_empty_conditions(): void
+    {
+        $this->fixture('final', 2, 'failed');
+        $data = $this->export(1);
+        $this->assertSame('incomplete', $data['validation']['status']);
+        $this->assertFalse($data['validation']['final_research_evidence']);
+        $this->assertCount(3, $data['runs']);
+        $this->assertNull($data['runs'][2]['run_id']);
+        $this->assertNull($data['runs'][2]['invocation_count']);
+        $this->assertCount(8, $data['conditions']);
+        $this->assertNull($data['conditions'][2]['browser_coverage']);
+        $this->assertNull($data['conditions'][1]['tracking_mode_combined_coverage_delta_pp']);
+        $this->assertStringContainsString('DIAGNOSTIC ONLY', file_get_contents($this->dir.'/export/summary.md'));
+    }
+
+    public function test_meta_http_success_without_receipt_is_measurable_rejection(): void
+    {
+        $this->fixture('pilot', 8, 'meta_rejected');
+        $data = $this->export();
+        $this->assertSame(0.75, $data['conditions'][5]['server_acceptance']);
+        $this->assertSame(1, $data['conditions'][5]['failed_dispatch_count']);
+        $this->assertSame(3, $data['conditions'][5]['overlap_count']);
+    }
+
+    public function test_zero_observed_transports_with_intact_instrumentation_is_a_result(): void
+    {
+        $this->fixture('pilot', 8, 'no_transports');
+        $data = $this->export();
+        $this->assertEquals(0, $data['conditions'][0]['browser_coverage']);
+        $this->assertEquals(1, $data['conditions'][0]['browser_loss']);
+        $this->assertSame(4, $data['conditions'][0]['invocation_count']);
+        $this->assertNull($data['events'][0]['browser_http_status']);
+        $this->assertNull($data['events'][0]['browser_outcome']);
+        $this->assertSame(3, $data['conditions'][1]['server_only_count']);
+    }
+
+    public function test_unresolved_dispatch_is_not_a_rejection(): void
+    {
+        $this->fixture('pilot', 2, 'pending');
+        $data = $this->export(1);
+        $this->assertSame('incomplete', $data['validation']['status']);
+        $this->assertSame('pending', $data['events'][5]['server_status']);
+        $this->assertNull($data['events'][5]['server_acknowledged']);
+        $this->assertSame(0, $data['conditions'][1]['included_sessions']);
+    }
+
+    public function test_wrong_destination_never_qualifies_even_with_a_2xx_response(): void
+    {
+        $this->fixture('pilot', 1, 'wrong_destination');
+        $data = $this->export(1);
+        $this->assertSame(0.75, $data['conditions'][0]['browser_coverage']);
+        $this->assertFalse($data['events'][2]['browser_response']);
+        $this->assertContains('transport_identity', $data['runs'][0]['review']);
+    }
+
+    public function test_contamination_wrong_mapping_and_revision_or_configuration_drift_are_invalid(): void
+    {
+        $this->fixture();
+        $runs = ExperimentRun::orderBy('id')->get();
+        foreach (['condition_label' => 'E', 'git_commit' => str_repeat('b', 40), 'configuration' => 'wrong',
+            'collection_role' => 'comparative_final', 'experiment_family' => 'meta_validation'] as $key => $value) {
+            $run = $runs->shift();
+            $run->update(['metadata' => array_replace($run->metadata, [$key => $value])]);
+        }
+        BrowserTrackingObservation::where('experiment_run_id', $runs->first()->id)->first()->update(['provider' => 'meta']);
+        $data = $this->export(1);
+        $this->assertSame('invalid', $data['validation']['status']);
+        $this->assertContains('batch_contamination', $data['validation']['integrity_errors']);
+        $this->assertContains('run_mapping', $data['runs'][0]['errors']);
+        $this->assertContains('frozen_git_commit', $data['runs'][1]['errors']);
+        $this->assertContains('frozen_configuration', $data['runs'][2]['errors']);
+        $this->assertContains('foreign_browser_provider', $data['runs'][5]['errors']);
+        $this->assertCount(24, $data['events']);
+    }
+
+    public function test_changed_artifact_and_invalid_manifest_checksum_are_detected(): void
+    {
+        $this->fixture('pilot', 1);
+        $path = $this->dir.'/manifest.json';
+        $m = json_decode(file_get_contents($path), true);
+        $m['runs'][0]['round'] = 9;
+        file_put_contents($path, json_encode($m));
+        file_put_contents($this->dir.'/'.$m['runs'][0]['run_id'].'/browser-summary.json', '{}');
+        $data = $this->export(1);
+        $this->assertContains('manifest_checksum', $data['validation']['integrity_errors']);
+        $this->assertContains('artifact_mismatch', $data['runs'][0]['errors']);
+        $this->assertContains('schedule_mapping', $data['runs'][0]['errors']);
+    }
+
+    public function test_zero_sessions_and_unsafe_or_active_batches(): void
+    {
+        $this->fixture('pilot', 0);
+        $this->assertSame(1, Artisan::call('research:export-comparative', ['batch' => '../fixture']));
+        touch($this->dir.'/.collecting');
+        $this->assertSame(1, Artisan::call('research:export-comparative', ['batch' => 'fixture']));
+        $this->assertDirectoryDoesNotExist($this->dir.'/export');
+        unlink($this->dir.'/.collecting');
+        $data = $this->export(1);
+        $this->assertSame([], $data['runs']);
+        $this->assertNull($data['conditions'][0]['combined_coverage']);
+        $this->assertStringContainsString('attempt_number', file_get_contents($this->dir.'/export/attempts.csv'));
+        file_put_contents($this->dir.'/export/summary.md', 'existing evidence');
+        $this->assertSame(1, Artisan::call('research:export-comparative', ['batch' => 'fixture']));
+        $this->assertSame('existing evidence', file_get_contents($this->dir.'/export/summary.md'));
+    }
+}
