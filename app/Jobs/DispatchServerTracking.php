@@ -34,8 +34,15 @@ class DispatchServerTracking implements ShouldQueue
         $attempt = ServerTrackingAttempt::create(['server_tracking_dispatch_id' => $dispatch->id, 'attempt_number' => $dispatch->attempt_count + 1, 'started_at' => now(), 'outcome' => 'processing']);
         $dispatch->update(['status' => ServerTrackingDispatchStatus::Processing, 'attempt_count' => $attempt->attempt_number, 'first_attempted_at' => $dispatch->first_attempted_at ?? now()]);
         $started = microtime(true);
-        $ga4Validation = $dispatch->provider === 'ga4' && TrackingProviders::ga4Validation($dispatch->groundTruthEvent->experimentRun);
+        $run = $dispatch->groundTruthEvent->experimentRun;
+        $comparative = TrackingProviders::comparative($run);
+        $ga4Validation = $dispatch->provider === 'ga4' && (TrackingProviders::ga4Validation($run) || $comparative);
         try {
+            if ($comparative && (! TrackingProviders::allows($run, $dispatch->provider)
+                || $run->tracking_mode !== 'server_augmented' || $run->status->value !== 'completed'
+                || $dispatch->experiment_run_id !== $run->id)) {
+                throw new InvalidArgumentException('Invalid comparative dispatch.');
+            }
             if ($dispatch->provider === 'ga4') {
                 if ($ga4Validation && (! config('tracking.ga4.server_enabled') || $dispatch->target_id !== config('tracking.ga4.server_measurement_id'))) {
                     throw new InvalidArgumentException('GA4 validation destination changed.');
@@ -43,6 +50,7 @@ class DispatchServerTracking implements ShouldQueue
                 $payload = $ga4->make($dispatch->groundTruthEvent);
                 $url = config('tracking.ga4.server_endpoint').'?measurement_id='.rawurlencode($dispatch->target_id).'&api_secret='.rawurlencode(config('tracking.ga4.server_api_secret'));
                 $http = Http::connectTimeout(3)->timeout(10);
+                if ($comparative) $started = microtime(true);
                 $response = ($ga4Validation ? $http->withoutRedirecting() : $http)->post($url, $payload);
             } else {
                 if (! config('tracking.meta.capi_enabled') || $dispatch->target_id !== config('tracking.meta.pixel_id')) {
@@ -50,9 +58,13 @@ class DispatchServerTracking implements ShouldQueue
                 }
                 $payload = $meta->make($dispatch->groundTruthEvent, $this->metaContext($dispatch));
                 $url = 'https://graph.facebook.com/'.($dispatch->api_version ?? config('tracking.meta.graph_api_version')).'/'.$dispatch->target_id.'/events';
-                $response = Http::connectTimeout(3)->timeout(10)->withoutRedirecting()
-                    ->withToken(config('tracking.meta.capi_access_token'))->post($url, $payload);
+                $http = Http::connectTimeout(3)->timeout(10)->withoutRedirecting()
+                    ->withToken(config('tracking.meta.capi_access_token'));
+                if ($comparative) $started = microtime(true);
+                $response = $http->post($url, $payload);
+                if ($comparative) unset($payload['test_event_code']);
             }
+            $received = microtime(true);
             $body = $ga4Validation ? [] : ($response->json() ?? []);
             if ($dispatch->provider === 'meta') {
                 $body = $this->metaEvidence(is_array($body) ? $body : []);
@@ -60,7 +72,7 @@ class DispatchServerTracking implements ShouldQueue
             $accepted = $response->successful() && ($dispatch->provider === 'ga4'
                 || (($body['events_received'] ?? null) === 1 && ! isset($body['error'])));
             $outcome = $accepted ? 'endpoint_accepted' : (($response->status() === 429 || $response->status() >= 500) ? 'http_error' : 'provider_rejected');
-            $attempt->update(['finished_at' => now(), 'latency_ms' => (int) ((microtime(true) - $started) * 1000), 'http_status' => $response->status(), 'outcome' => $outcome, 'response_payload' => $body]);
+            $attempt->update(['finished_at' => now(), 'latency_ms' => (int) ((($comparative ? $received : microtime(true)) - $started) * 1000), 'http_status' => $response->status(), 'outcome' => $outcome, 'response_payload' => $body]);
             $dispatch->update(['request_payload' => $payload, 'response_payload' => $body, 'last_http_status' => $response->status(), 'status' => $accepted ? ServerTrackingDispatchStatus::EndpointAccepted : ServerTrackingDispatchStatus::Failed, 'accepted_at' => $accepted ? now() : null, 'failed_at' => $accepted ? null : now()]);
             if ($outcome === 'http_error') throw new RetryableTrackingException('Transient provider HTTP '.$response->status());
         } catch (RetryableTrackingException $exception) {
@@ -89,7 +101,7 @@ class DispatchServerTracking implements ShouldQueue
     private function metaContext(ServerTrackingDispatch $dispatch): array
     {
         $context = $dispatch->request_context ?? [];
-        if (TrackingProviders::metaPilot($dispatch->groundTruthEvent->experimentRun)) {
+        if (TrackingProviders::cookieFreeMeta($dispatch->groundTruthEvent->experimentRun)) {
             return $context;
         }
         // A new browser has no Pixel cookie on its first GET. Validation drains

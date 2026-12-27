@@ -7,6 +7,7 @@
         "experiment:baseline": "node experiment-runner/run-baseline.js",
         "validate:meta": "node experiment-runner/run-baseline.js --meta-validation",
         "experiment:collect": "node experiment-runner/collect-experiment.js",
+        "experiment:collect-comparative": "node experiment-runner/collect-comparative.js",
         "experiment:collect-privacy-consent": "node experiment-runner/collect-privacy-consent.js",
         "test:experiment-runner": "node --test experiment-runner/**/*.test.js"
     },

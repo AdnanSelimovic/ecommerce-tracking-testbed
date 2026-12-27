@@ -1,4 +1,5 @@
 import { classifyRequest, findKnownUuids, requestFingerprint } from './provider-classifier.js';
+import { createHash } from 'node:crypto';
 
 export class NetworkObserver {
     constructor(context, knownUuids, policy = null) {
@@ -51,6 +52,37 @@ export class NetworkObserver {
             metadata: intentionallyBlocked ? { blocking_mode: 'controlled', policy_decision: 'block' } : null,
         };
         this.records.push({ base, rawUrl: request.url(), rawPostData: postData });
+    }
+
+    // A read-only snapshot at the comparative cutoff. Preserve outstanding
+    // requests separately from clean finishes, aborts and actual failures.
+    comparativeObservations(destinationDigest) {
+        const pending = [...this.requests.values()].map(({ request, classified, observedAt, responseStatus, url }) => ({
+            rawUrl: request.url(), rawPostData: request.postData(),
+            base: {
+                provider: classified.provider, layer: 'network', resource_kind: classified.resourceKind,
+                outcome: 'pending_at_cutoff', response_status: responseStatus, observed_at: observedAt.toISOString(),
+                request_host: url.hostname, request_path: url.pathname, request_method: request.method(),
+                request_fingerprint: requestFingerprint(request.method(), request.url(), request.postData()),
+            },
+        }));
+        return [...this.records, ...pending].map(({ base, rawUrl, rawPostData }) => {
+            if (base.resource_kind !== 'event_transport') return base;
+            const params = new URL(rawUrl).searchParams;
+            for (const line of (rawPostData ?? '').split(/\r?\n/)) {
+                for (const [key, value] of new URLSearchParams(line)) params.append(key, value);
+            }
+            const one = (key) => params.getAll(key).length === 1 ? params.get(key) : null;
+            const meta = base.provider === 'meta';
+            const uuid = one(meta ? 'eid' : 'ep.testbed_event_id');
+            const destination = one(meta ? 'id' : 'tid');
+            const matches = !!destination && createHash('sha256').update(destination).digest('hex') === destinationDigest;
+            return {
+                ...base, provider_event_name: one(meta ? 'ev' : 'en'),
+                metadata: { ...base.metadata, destination_matches: matches },
+                ...(this.knownUuids.includes(uuid) ? { ground_truth_event_id: uuid, correlation_method: 'embedded_event_uuid' } : {}),
+            };
+        });
     }
 
     observations(ga4Destination = null) {

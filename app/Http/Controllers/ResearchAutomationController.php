@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\BrowserTrackingObservation;
 use App\Models\ExperimentRun;
 use App\Models\GroundTruthEvent;
+use App\Research\ComparativeProtocol;
 use App\Services\ExperimentRunContext;
 use App\Services\ExperimentRunManager;
 use App\Tracking\TrackingProviders;
@@ -48,6 +49,10 @@ class ResearchAutomationController extends Controller
         $this->ensureMetadataIsBounded($attributes['metadata'] ?? null);
 
         $metadata = $attributes['metadata'] ?? [];
+        if (($metadata['experiment_family'] ?? null) === 'comparative'
+            || in_array($metadata['collection_role'] ?? null, ['comparative_pilot', 'comparative_final'], true)) {
+            abort_unless(ComparativeProtocol::admissible($attributes, $metadata), 422, 'Invalid comparative run or duplicate position.');
+        }
         $pilot = $metadata['meta_pilot'] ?? null;
         if ($pilot !== null) {
             abort_unless(($metadata['experiment_family'] ?? null) === 'meta_validation'
@@ -118,7 +123,8 @@ class ResearchAutomationController extends Controller
             'observations.*.resource_kind' => ['required', Rule::in(['script', 'event_transport'])],
             'observations.*.canonical_event_name' => ['nullable', 'string', 'max:100'],
             'observations.*.provider_event_name' => ['nullable', 'string', 'max:100'],
-            'observations.*.outcome' => ['required', Rule::in(['issued', 'finished', 'failed', 'response_received_aborted', 'blocked_by_client'])],
+            'observations.*.outcome' => ['required', Rule::in(['issued', 'finished', 'failed', 'response_received_aborted', 'blocked_by_client',
+                ...(TrackingProviders::comparative($run) ? ['pending_at_cutoff'] : [])])],
             'observations.*.correlation_method' => ['nullable', Rule::in(['embedded_event_uuid'])],
             'observations.*.request_method' => ['nullable', 'string', 'max:16'],
             'observations.*.request_host' => ['nullable', 'string', 'max:255'],

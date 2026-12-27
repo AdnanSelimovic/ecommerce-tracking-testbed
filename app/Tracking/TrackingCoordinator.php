@@ -22,10 +22,10 @@ class TrackingCoordinator
             // Use the canonical request URL without query parameters.
             'event_source_url' => $this->request->url(),
         ]);
-        if (TrackingProviders::metaPilot($event->experimentRun)) {
+        if ($event->experimentRun && TrackingProviders::cookieFreeMeta($event->experimentRun)) {
             // Pixel may set its normal cookies. Keep them out of this pilot's
             // persisted request context, even on later funnel requests.
-            if ($event->experimentRun->metadata['meta_pilot'] === 'unblocked') {
+            if (TrackingProviders::comparative($event->experimentRun) || $event->experimentRun->metadata['meta_pilot'] === 'unblocked') {
                 unset($context['fbp'], $context['fbc']);
             }
             // Local WAMP pilots only. Never forward proxy headers, a public

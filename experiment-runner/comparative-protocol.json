@@ -1,0 +1,43 @@
+{
+    "family": "comparative",
+    "version": 1,
+    "fixed": {
+        "browser": "chromium",
+        "chromium_version": "153.0.8010.12",
+        "playwright_version": "1.63.0",
+        "headed": true,
+        "privacy_mode": "standard",
+        "consent_mode": "full",
+        "javascript_enabled": true,
+        "service_workers": "block",
+        "routing_enabled": true,
+        "observation_window_ms": 10000,
+        "base_url": "http://ecommerce-tracking.test",
+        "product_slug": "testbed-wireless-headphones",
+        "quantity": 1,
+        "value_minor": 12900,
+        "currency": "EUR",
+        "meta_matching": "direct_loopback_and_agent",
+        "worker_horizon_seconds": 180,
+        "max_attempts": 3,
+        "retry_delays_seconds": [5, 30]
+    },
+    "conditions": {
+        "A": {"provider":"ga4", "tracking_mode":"client_only", "blocking_mode":"none"},
+        "B": {"provider":"ga4", "tracking_mode":"server_augmented", "blocking_mode":"none"},
+        "C": {"provider":"ga4", "tracking_mode":"client_only", "blocking_mode":"controlled"},
+        "D": {"provider":"ga4", "tracking_mode":"server_augmented", "blocking_mode":"controlled"},
+        "E": {"provider":"meta", "tracking_mode":"client_only", "blocking_mode":"none"},
+        "F": {"provider":"meta", "tracking_mode":"server_augmented", "blocking_mode":"none"},
+        "G": {"provider":"meta", "tracking_mode":"client_only", "blocking_mode":"controlled"},
+        "H": {"provider":"meta", "tracking_mode":"server_augmented", "blocking_mode":"controlled"}
+    },
+    "first_round": [0,1,7,2,6,3,5,4],
+    "round_shifts": [0,1,2,3,4,5,6,7,0,4],
+    "events": {
+        "view_item": "ViewContent",
+        "add_to_cart": "AddToCart",
+        "begin_checkout": "InitiateCheckout",
+        "purchase": "Purchase"
+    }
+}

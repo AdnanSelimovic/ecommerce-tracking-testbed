@@ -15,7 +15,7 @@ class MetaServerPayloadFactory
         $source = $context['event_source_url'] ?? '';
         $agent = $context['client_user_agent'] ?? '';
         $user = ['client_user_agent' => $agent];
-        if (TrackingProviders::metaPilot($event->experimentRun)) {
+        if ($event->experimentRun && TrackingProviders::cookieFreeMeta($event->experimentRun)) {
             $peer = $context['client_ip_address'] ?? null;
             if (! in_array($peer, ['::1', '127.0.0.1'], true) || isset($context['fbp']) || isset($context['fbc'])) {
                 throw new InvalidArgumentException('Pilot requires a direct loopback peer and no Meta cookies.');
@@ -51,7 +51,7 @@ class MetaServerPayloadFactory
         $code = config('tracking.meta.capi_test_event_code');
         if (filled($code)) {
             $payload['test_event_code'] = $code;
-        } elseif (TrackingProviders::metaValidation($event->experimentRun)) {
+        } elseif (TrackingProviders::metaValidation($event->experimentRun) || TrackingProviders::comparative($event->experimentRun)) {
             throw new InvalidArgumentException('Meta validation requires a test event code.');
         }
 

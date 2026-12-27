@@ -4,10 +4,39 @@ use App\Models\GroundTruthEvent;
 use App\Models\ExperimentRun;
 use App\Models\ServerTrackingDispatch;
 use App\Models\BrowserTrackingObservation;
+use App\Research\ComparativeProtocol;
+use App\Research\ComparativeWorker;
 use App\Tracking\Ga4ServerPayloadFactory;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
+
+Artisan::command('research:comparative-check {batch}', function (string $batch): int {
+    try {
+        $config = ComparativeProtocol::configuration();
+        $runs = ExperimentRun::where('metadata->collection_batch_id', $batch)->orderBy('id')->get();
+        $this->line(json_encode($config + ['runs' => $runs->map(fn ($run) => [
+            'id' => $run->run_id, 'position' => $run->metadata['schedule_position'] ?? null,
+            'status' => $run->status->value, 'family' => $run->metadata['experiment_family'] ?? null,
+            'role' => $run->metadata['collection_role'] ?? null,
+            'configuration' => $run->metadata['configuration'] ?? null,
+            'revision' => $run->metadata['git_commit'] ?? null,
+        ])], JSON_THROW_ON_ERROR));
+        return self::SUCCESS;
+    } catch (Throwable) {
+        $this->error('Comparative configuration or batch check failed.');
+        return self::FAILURE;
+    }
+})->purpose('Check comparative configuration and recorded positions without exposing credentials');
+
+Artisan::command('research:comparative-process {runId} {batch} {position} {--inspect-only}',
+    function (string $runId, string $batch, string $position, ComparativeWorker $worker): int {
+        $run = ExperimentRun::where('run_id', $runId)->where('metadata->experiment_family', 'comparative')->sole();
+        $result = $worker->collect($run, $batch, (int) $position, $this->option('inspect-only'));
+        $this->line(json_encode($result, JSON_THROW_ON_ERROR));
+
+        return $result['issue'] ? self::FAILURE : self::SUCCESS;
+    })->purpose('Verify one comparative run and process only its owned dispatches');
 
 Artisan::command('tracking:validate-ga4-server {eventId}', function (string $eventId, Ga4ServerPayloadFactory $payloads): int {
     if (! config('tracking.ga4.server_enabled')) {

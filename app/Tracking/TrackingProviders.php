@@ -3,6 +3,7 @@
 namespace App\Tracking;
 
 use App\Models\ExperimentRun;
+use App\Research\ComparativeProtocol;
 
 final class TrackingProviders
 {
@@ -24,8 +25,23 @@ final class TrackingProviders
             && in_array($run->metadata['meta_pilot'] ?? null, self::META_PILOTS, true);
     }
 
+    public static function comparative(ExperimentRun $run): bool
+    {
+        return ($run->metadata['experiment_family'] ?? null) === 'comparative';
+    }
+
+    public static function cookieFreeMeta(ExperimentRun $run): bool
+    {
+        return self::metaPilot($run) || self::comparative($run);
+    }
+
     public static function allows(ExperimentRun $run, string $provider): bool
     {
+        if (self::comparative($run)) {
+            return ($run->metadata['provider'] ?? null) === $provider
+                && ComparativeProtocol::matches($run->getAttributes(), $run->metadata);
+        }
+
         if ($provider === 'ga4') {
             return ! self::metaValidation($run);
         }

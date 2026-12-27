@@ -6,6 +6,7 @@ use App\Enums\ServerTrackingDispatchStatus;
 use App\Jobs\DispatchServerTracking;
 use App\Models\GroundTruthEvent;
 use App\Models\ServerTrackingDispatch;
+use App\Research\ComparativeProtocol;
 
 class ServerTrackingScheduler
 {
@@ -39,6 +40,7 @@ class ServerTrackingScheduler
 
             if ($dispatch->wasRecentlyCreated) {
                 $queue = match (true) {
+                    TrackingProviders::comparative($run) => ComparativeProtocol::queue($run),
                     TrackingProviders::metaPilot($run) => 'meta-pilot',
                     TrackingProviders::metaValidation($run) => 'meta-validation',
                     TrackingProviders::ga4Validation($run) => 'ga4-validation',
