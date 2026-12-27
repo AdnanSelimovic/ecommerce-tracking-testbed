@@ -1,13 +1,13 @@
-# Comparative dataset export · Phase 3
+# Comparative dataset export · Phases 3 and 4B
 
 The read-only Artisan exporter supports the two research questions about controlled blocking and server augmentation. It reads one [comparative collection](comparative-collector.md), the shared [protocol](../experiment-runner/comparative-protocol.json), the persisted Laravel evidence and the matching browser artifacts. It does not launch a browser, contact providers, dispatch jobs, consume a queue or update research rows. It writes a local export only.
 
-## Future operation
+## Offline operation
 
 Use the project root and the database containing the corresponding collection. Wait for the collector to exit, including any bounded worker. Keep the original manifest and per-run directories together. These PowerShell examples assume the batch names suggested in the collector guide. Substitute the actual batch ID.
 
 ```powershell
-# After the future engineering pilot
+# After an engineering pilot
 php artisan research:export-comparative infoteh-pilot-01
 
 # After the future final collection
@@ -74,6 +74,14 @@ Pooled coverage uses distinct events. `session_<metric>_*` summarizes one ratio 
 
 The exporter checks the manifest checksum and fixed specification, scheduled label and replication, contiguous attempts, UUID ownership, recorded role, revision and configuration fingerprint, browser artifact hashes and observations, ordered ground truth, product fields, provider isolation, blocking, dispatch eligibility, attempt numbering, terminal outcomes and agreement with collector snapshots. It uses recorded configuration for reproducibility and does not need current provider access. The checksums detect accidental changes. They do not authenticate the original collection.
 
+### Browser observation reconciliation
+
+Laravel validates optional event UUIDs before the required fields on each observation. Its wildcard rules can populate the validated array with UUID-bearing entries before loader entries. Database insertion order can therefore differ from the original browser file order. The original exporter compared the two sequences by position. The original test fixture inserted directly into the database and missed this behavior.
+
+For each session the exporter now maps database event keys back to ground-truth UUIDs and compares two multisets. Each group uses typed evidence including layer, provider, resource kind, canonical and provider names, lifecycle, correlation method, request method, host, path, fingerprint, timestamps, duration, response status, failure text and policy metadata. Within each group it compares the sorted list of UUID and destination-match pairs, retaining every occurrence. This detects reassigned identities and changed multiplicities even when the total count stays constant. Only the comparison is order independent. The original files, stored rows, event sequence and attempt chronology stay intact.
+
+Absent optional fields correspond to database nulls. Timestamp comparison uses the whole seconds retained by both SQL timestamp columns. Original fractional timestamps remain protected by artifact hashes and duration is compared in milliseconds. Metadata key order carries no meaning. The exporter keeps these comparison values in memory. It never includes raw failure text in the output.
+
 - **Integrity errors** include contamination, drift, identity or schedule conflicts, wrong provider, evidence mismatches and broken instrumentation. Foreign families and roles contribute no event or attempt rows. Unlisted records are flagged and excluded.
 - **Incomplete collection** includes unattempted positions, interrupted launches and unresolved deliveries. Diagnostic files retain safely attributable observations. Only individually valid completed sessions enter descriptive condition totals. Whole-batch validity is separate from local completeness.
 - **Delivery outcomes** include absent browser responses, HTTP errors, provider rejection and retries. Valid measurements remain in the denominators regardless of delivery success.
@@ -89,4 +97,14 @@ php artisan test --compact
 npm.cmd run test:experiment-runner
 ```
 
-The fixture calls the existing Node scheduler and browser assessment functions with simulated observations. PHP tests use temporary storage, guarded in-memory SQLite, fake queues and mocked HTTP. Synthetic results demonstrate calculations only. Phase 4 still needs to verify the integrated collector and exporter on an authorized live pilot.
+The fixture calls the existing Node scheduler and browser assessment functions with simulated observations, then posts through the Laravel observation endpoint. PHP tests use temporary storage, guarded in-memory SQLite, fake queues and mocked HTTP. Regression cases cover reordered rows, identical duplicates, missing or extra occurrences, reassigned UUIDs, destination and policy differences, and changes to request, timing, response and lifecycle evidence.
+
+## Phase 4B offline revalidation
+
+The Phase 4A pilot `infoteh-phase4a-pilot-20261227-01` was collected on clean revision `abadf43de69a19de329e5a083dc60dbf4d4640d9`. The manifest and exported `git_commit` identify that collection. Phase 4B used the uncommitted working tree on that base with only [ComparativeEvidence.php](../app/Research/ComparativeEvidence.php) changed in the production export path. Its file SHA-256 at revalidation was `448b25bffd8fcb6e91ab96f7069893242c5a82713fa2730bd51443a2c8958d33`. Revision and configuration checks are unchanged.
+
+The original seven diagnostic files remain in the private batch directory under `export-phase4a-invalid/`, with sibling `export-phase4a-invalid.sha256`. The original export excluded every session for positional observation and identity mismatches. The corrected `export/` validated all eight sessions with zero integrity errors or incomplete reasons. A second export left all seven hashes and modification times unchanged.
+
+Independent checks reconciled 112 observations and 32 distinct ground-truth events. There were 16 qualifying browser responses, eight strict completions, 16 controlled loader blocks and 16 acknowledgments in 16 attempts. The union covered 24 events, including eight server-only and eight overlapping events. All eight Meta receipts carried one advisory each. Two SDK diagnostics were recorded separately. No unmatched transports, cross-provider traffic or retries were observed.
+
+The pilot remains engineering evidence only. Freeze a clean revision and configuration before any separately authorized final collection. Retain the pilot and both exports outside the final sample.

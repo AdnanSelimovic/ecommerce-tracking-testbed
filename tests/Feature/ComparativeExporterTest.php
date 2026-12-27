@@ -12,6 +12,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Process\Process;
 use Tests\TestCase;
 
@@ -67,10 +68,8 @@ class ComparativeExporterTest extends TestCase
                 ])->id;
             }
             $obs = json_decode(file_get_contents($this->dir.'/'.$slot['run_id'].'/browser-observations.json'), true);
-            foreach ($obs as $o) {
-                $o['ground_truth_event_id'] = $ids[$o['ground_truth_event_id'] ?? ''] ?? null;
-                $run->browserTrackingObservations()->create($o + ['observed_at' => now(), 'failure_text' => 'SENSITIVE-URL']);
-            }
+            $this->postJson(route('research.automation.runs.observations', $run), ['observations' => $obs])
+                ->assertCreated()->assertJsonPath('inserted', count($obs));
             foreach ($slot['server']['dispatches'] as $d) {
                 $last = Arr::last($d['attempts']);
                 $dispatch = ServerTrackingDispatch::create([
@@ -97,6 +96,75 @@ class ComparativeExporterTest extends TestCase
         $exit = Artisan::call('research:export-comparative', ['batch' => 'fixture']);
         $this->assertSame($expected, $exit, Artisan::output());
         return json_decode(file_get_contents($this->dir.'/export/dataset.json'), true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    public function test_ingested_interleaved_observations_and_reordered_duplicates_reconcile(): void
+    {
+        $this->fixture();
+        $blocked = ExperimentRun::orderBy('id')->skip(2)->firstOrFail();
+        $artifact = json_decode(file_get_contents($this->dir.'/'.$blocked->run_id.'/browser-observations.json'), true);
+        $this->assertNotSame(array_column($artifact, 'resource_kind'),
+            $blocked->browserTrackingObservations()->orderBy('id')->pluck('resource_kind')->all());
+
+        // Impose a second, unrelated permutation while retaining both identical transports.
+        $run = ExperimentRun::orderBy('id')->skip(1)->firstOrFail();
+        $rows = $run->browserTrackingObservations()->orderByDesc('id')->get();
+        $run->browserTrackingObservations()->delete();
+        foreach ($rows as $row) $row->replicate()->save();
+
+        $data = $this->export();
+        $this->assertSame([], $data['validation']['integrity_errors']);
+        $this->assertSame(8, $data['validation']['included_sessions']);
+        $this->assertSame(2, $data['events'][5]['transport_count']);
+        $this->assertSame(1, $data['events'][5]['duplicate_count']);
+    }
+
+    public static function observationChanges(): array
+    {
+        return [
+            'missing' => ['missing', 'artifact_count'],
+            'unexpected' => ['extra', 'artifact_count'],
+            'same count, different multiplicities' => ['multiplicity', 'artifact_observation'],
+            'swapped event associations' => ['swap', 'artifact_identity'],
+            'destination' => ['destination', 'artifact_identity'],
+            'lifecycle' => [['outcome' => 'finished'], 'artifact_observation'],
+            'different successful response' => [['response_status' => 200], 'artifact_observation'],
+            'fingerprint' => [['request_fingerprint' => str_repeat('f', 64)], 'artifact_observation'],
+            'duration' => [['duration_ms' => 21], 'artifact_observation'],
+            'request path' => [['request_path' => '/changed'], 'artifact_observation'],
+            'event name' => [['provider_event_name' => 'other'], 'artifact_observation'],
+            'timestamp' => [['observed_at' => '2026-01-01 00:00:01'], 'artifact_observation'],
+            'policy' => ['policy', 'artifact_observation'],
+        ];
+    }
+
+    #[DataProvider('observationChanges')]
+    public function test_changed_observation_evidence_stays_invalid(string|array $change, string $error): void
+    {
+        $this->fixture('pilot', 3);
+        $index = $change === 'policy' ? 2 : 1;
+        $run = ExperimentRun::orderBy('id')->skip($index)->firstOrFail();
+        $network = $run->browserTrackingObservations()->where('layer', 'network')->orderBy('id')->get();
+        $first = $network[0];
+        if ($change === 'swap') {
+            $id = $first->ground_truth_event_id;
+            $first->update(['ground_truth_event_id' => $network[1]->ground_truth_event_id]);
+            $network[1]->update(['ground_truth_event_id' => $id]);
+        } else {
+            match ($change) {
+                'missing' => $network[1]->delete(),
+                'extra' => $network[1]->replicate()->save(),
+                'multiplicity' => $network[1]->update($first->only($first->getFillable())),
+                'destination' => $first->update(['metadata' => ['destination_matches' => false]]),
+                'policy' => $first->update(['metadata' => ['policy_decision' => 'continue']]),
+                default => $first->update($change),
+            };
+        }
+
+        $data = $this->export(1);
+        $this->assertSame('invalid', $data['validation']['status']);
+        $this->assertContains($error, $data['runs'][$index]['errors']);
+        $this->assertSame('invalid', $data['runs'][$index]['integrity']);
     }
 
     public function test_pilot_uuid_union_retry_latency_diagnostics_and_deterministic_safe_files(): void

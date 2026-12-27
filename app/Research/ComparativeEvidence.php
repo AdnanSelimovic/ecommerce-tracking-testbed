@@ -17,6 +17,12 @@ final class ComparativeEvidence
 
     private const LIFECYCLES = ['finished', 'response_received_aborted', 'failed', 'blocked_by_client', 'pending_at_cutoff'];
     private const OUTCOMES = ['endpoint_accepted', 'http_error', 'connection_error', 'provider_rejected', 'invalid_payload', 'processing'];
+    private const OBSERVATION_FIELDS = [
+        'layer', 'provider', 'resource_kind', 'canonical_event_name', 'provider_event_name',
+        'outcome', 'correlation_method', 'request_method', 'request_host', 'request_path',
+        'request_fingerprint', 'observed_at', 'finished_at', 'duration_ms', 'response_status',
+        'failure_text', 'metadata', 'ground_truth_event_id',
+    ];
 
     public function __construct(private array $identity, private array $slot) {}
 
@@ -89,16 +95,18 @@ final class ComparativeEvidence
         if ($network->contains('outcome', 'pending_at_cutoff')) $this->warnings[] = 'pending_at_cutoff';
         if ($artifact !== null) {
             if (count($artifact) !== $obs->count()) $this->errors[] = 'artifact_count';
-            foreach ($obs as $i => $o) {
-                $a = $artifact[$i] ?? [];
-                foreach (['layer', 'provider', 'resource_kind', 'provider_event_name', 'response_status',
-                    'outcome', 'correlation_method', 'request_fingerprint'] as $field) {
-                    if (($a[$field] ?? null) !== $o->$field) $this->errors[] = 'artifact_observation';
-                }
-                if (($a['ground_truth_event_id'] ?? null) !== $ids->get($o->ground_truth_event_id)
-                    || ($a['metadata']['destination_matches'] ?? null) !== ($o->metadata['destination_matches'] ?? null)) {
-                    $this->errors[] = 'artifact_identity';
-                }
+            $persisted = [];
+            foreach ($obs as $o) {
+                $row = $o->attributesToArray();
+                $row['ground_truth_event_id'] = $ids->get($o->ground_truth_event_id);
+                $persisted[] = $row;
+            }
+            $expected = self::observationGroups($artifact);
+            $actual = self::observationGroups($persisted);
+            if (array_map('count', $expected) !== array_map('count', $actual)) {
+                $this->errors[] = 'artifact_observation';
+            } elseif ($expected !== $actual) {
+                $this->errors[] = 'artifact_identity';
             }
         }
 
@@ -195,6 +203,38 @@ final class ComparativeEvidence
             'sdk_diagnostic_count' => $audit ? (int) ($traffic['meta_sdk_diagnostic'] ?? 0) : null,
             'unexpected_request_count' => $audit ? (int) ($traffic['unexpected'] ?? 0) : null,
         ];
+    }
+
+    /**
+     * Laravel wildcard validation can reorder rows before insertion. Group by the
+     * complete typed evidence and retain every UUID/destination pair in its group.
+     * Serialized keys stay in memory and are never logged or deserialized.
+     */
+    private static function observationGroups(array $rows): array
+    {
+        $groups = [];
+        foreach ($rows as $row) {
+            $fields = [];
+            foreach (self::OBSERVATION_FIELDS as $field) {
+                $fields[$field] = $row[$field] ?? null;
+            }
+            // Both SQL timestamp columns persist whole seconds. Duration stays in ms.
+            foreach (['observed_at', 'finished_at'] as $field) {
+                if (is_string($fields[$field])) {
+                    $fields[$field] = preg_replace('/\.\d{1,6}Z$/D', 'Z', $fields[$field]);
+                }
+            }
+            $identity = [$fields['ground_truth_event_id'], $fields['metadata']['destination_matches'] ?? null];
+            unset($fields['ground_truth_event_id'], $fields['metadata']['destination_matches']);
+            if (is_array($fields['metadata'])) {
+                ksort($fields['metadata'], SORT_STRING);
+            }
+            $groups[serialize($fields)][] = serialize($identity);
+        }
+        ksort($groups, SORT_STRING);
+        foreach ($groups as &$identities) sort($identities, SORT_STRING);
+
+        return $groups;
     }
 
     private function transport($row, ?string $name): array

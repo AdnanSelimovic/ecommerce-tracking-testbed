@@ -37,7 +37,7 @@ for (const slot of batch.runs.slice(0, Number(count))) {
                 correlation_method: 'embedded_event_uuid', response_status: meta ? 200 : 204, metadata: { destination_matches: true } };
             if (variant === 'wrong_destination' && i === 2) request.metadata.destination_matches = false;
             obs.push(request);
-            if (label === 'B' && i === 1) obs.push(request);
+            if (label === 'B' && i === 1) obs.push({ ...request });
             if (label === 'F' && !i) obs.push({ ...request, ground_truth_event_id: null, correlation_method: null });
         }
         if (slot.tracking_mode === 'client_only') continue;
@@ -55,6 +55,15 @@ for (const slot of batch.runs.slice(0, Number(count))) {
         server.push({ event_id: event.event_id, provider, status: pending ? 'pending' : rejected ? 'failed' : 'endpoint_accepted',
             acknowledged: !pending && !rejected, queued_at: stamp(i * 10), queue_wait_seconds: pending ? null : 41 - 9 * i,
             retry_count: Math.max(0, attempts.length - 1), attempts });
+    }
+    for (const o of obs) {
+        o.observed_at = '2026-01-01T00:00:00.123Z';
+        if (o.layer === 'network') {
+            o.finished_at = '2026-01-01T00:00:00.143Z';
+            o.duration_ms = 20;
+            o.request_fingerprint = digest(JSON.stringify(o));
+            if (o.outcome !== 'finished') o.failure_text = 'SENSITIVE-URL';
+        }
     }
     const tracker = obs.filter((o) => o.layer === 'network').length;
     const audit = { page_checks: 4, page_errors: 0, bad_config: 0, routed_documents: 4, routed_tracker: tracker,
