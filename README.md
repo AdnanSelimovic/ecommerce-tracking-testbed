@@ -295,11 +295,55 @@ GA4_MEASUREMENT_ID=G-...
 META_PIXEL_ID=...
 ```
 
-The Milestone 3 baseline dispatches only when a browser session has a running
-experiment run with `tracking_mode` of `client_only` or `server_augmented` and
-`consent_mode` of `full`. This is a temporary full-consent-only research policy,
-not consent management. `partial` and `none` dispatch nothing while Laravel
-continues to record ground truth.
+Client delivery requires a running session-bound `client_only` or
+`server_augmented` run. Full consent permits configured providers, partial
+permits only GA4 browser tracking and none permits neither. Both GA4 final
+collections exclude Meta. Laravel records ground truth independently.
+
+### Meta engineering validation
+
+See [validation evidence and limitations](docs/meta-validation.md). Use the
+dedicated research dataset only. Meta Test Events is a live destination.
+Configure `META_PIXEL_ID`, `META_CAPI_ACCESS_TOKEN` and
+`META_CAPI_TEST_EVENT_CODE` in the ignored local environment. Keep the
+automatic integration off. Verify WAMP and the catalogue are available, the
+validation queue is empty and no worker is already consuming it.
+
+```bash
+npm run build
+php artisan test
+npm run test:experiment-runner
+npm run validate:meta -- --tracking-mode=client_only
+# Check the browser evidence before proceeding.
+npm run validate:meta -- --tracking-mode=server_augmented
+# After the entire augmented funnel, process only the validation queue.
+php artisan queue:work --queue=meta-validation --stop-when-empty
+```
+
+These commands use headed Chromium, standard privacy, full consent, no
+controlled blocking and 10 seconds per action. They label runs
+`meta_validation` / `engineering_validation` with no final batch. Check
+`run-summary.json` and `browser-observations.json` for four distinct Pixel
+`eid` matches, expected names, no GA4 and no extra event destinations.
+The runner exits with an error if `browser_validation_problems` is nonempty.
+Validation skips raw browser traces. Inspect dispatches and attempts by run
+after the worker exits, including any delayed retries. Browser completion
+alone says nothing about server acceptance or Events Manager processing.
+The first GET lacks a Pixel cookie. Only this validation path may use a later
+genuine `_fbp` from the same single-session run. Without an adequate matching
+parameter the worker records a local failure. Do not infer server independence
+under blocking from this procedure.
+
+### Restricted Meta pilots
+
+The [methodology report](docs/meta-methodology.md) covers the isolated
+headless diagnostic and the two live engineering pilots. The pilots use
+headed Chromium and a separate `meta-pilot` queue. Only the actual local
+WAMP loopback peer and browser agent are used for CAPI matching. Ordinary
+validation keeps its existing cookie policy. The original GA4 collection
+commands keep their original settings.
+
+### Client payloads
 
 Each `GroundTruthEvent.event_id` is preserved in a provider-neutral client
 payload. GA4 receives it as `testbed_event_id` (with `testbed_run_id` and

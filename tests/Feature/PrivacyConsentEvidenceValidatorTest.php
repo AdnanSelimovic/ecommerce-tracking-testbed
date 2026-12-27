@@ -8,13 +8,10 @@ use App\Models\ExperimentRun;
 use App\Models\GroundTruthEvent;
 use App\Research\PrivacyConsentEvidenceValidator;
 use App\Tracking\Ga4ConsentProfile;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
 class PrivacyConsentEvidenceValidatorTest extends TestCase
 {
-    use RefreshDatabase;
-
     public function test_partial_consent_is_valid_with_zero_or_four_correlated_transports(): void
     {
         foreach ([0, 4] as $transports) {

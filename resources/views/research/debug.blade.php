@@ -10,7 +10,7 @@
     <div class="card">
         <p>GA4 client: <strong>{{ $ga4Configured ? 'configured' : 'disabled (no measurement ID)' }}</strong></p>
         <p>Meta Pixel client: <strong>{{ $metaConfigured ? 'configured' : 'disabled (no Pixel ID)' }}</strong></p>
-        <p>Current run eligibility: <strong>{{ $clientTrackingEligible ? 'eligible (full-consent controlled run)' : 'not eligible' }}</strong></p>
+        <p>Current run eligibility: <strong>{{ $clientTrackingEligible ? 'eligible subject to provider and consent settings' : 'not eligible' }}</strong></p>
         <p class="muted">This milestone dispatches only canonical ecommerce events. It does not claim that either platform received them.</p>
     </div>
 

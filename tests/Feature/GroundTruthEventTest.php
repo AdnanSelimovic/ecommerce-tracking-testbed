@@ -8,14 +8,11 @@ use App\Models\ExperimentRun;
 use App\Models\GroundTruthEvent;
 use App\Models\Order;
 use App\Models\Product;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use Tests\TestCase;
 
 class GroundTruthEventTest extends TestCase
 {
-    use RefreshDatabase;
-
     public function test_every_ground_truth_event_receives_a_unique_uuid(): void
     {
         $product = Product::factory()->create();

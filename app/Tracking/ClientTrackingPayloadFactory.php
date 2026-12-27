@@ -36,7 +36,7 @@ class ClientTrackingPayloadFactory
         return [[
             'product_id' => $event->product->id,
             'product_name' => $event->product->name,
-            'unit_price_minor' => $event->product->price_minor,
+            'unit_price_minor' => $event->payload['unit_price_minor'] ?? $event->value_minor ?? $event->product->price_minor,
             'quantity' => $event->quantity ?? 1,
         ]];
     }

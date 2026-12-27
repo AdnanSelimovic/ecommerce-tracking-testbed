@@ -8,6 +8,7 @@ import { ControlledNetworkPolicy } from './network-policy.js';
 import { prepareArtifacts, writeJson } from './artifacts.js';
 import { runScenario } from './scenario.js';
 import { consentProfile } from './privacy-consent.js';
+import { metaBrowserProblems } from './meta-validation.js';
 
 const require = createRequire(import.meta.url);
 const playwrightVersion = require('@playwright/test/package.json').version;
@@ -23,11 +24,22 @@ let policy;
 let observationsIngested = false;
 const jsObservations = [];
 const knownUuids = [];
+const externalRequests = new Map();
 
 try {
     browser = await chromium.launch({ headless: !options.headed });
     const browserVersion = browser.version();
     context = await browser.newContext({ serviceWorkers: 'block', javaScriptEnabled: options.privacyMode !== 'javascript_disabled' }); // A new, non-persistent context is one ExperimentRun.
+    if (options.metaValidation) {
+        // Count even pending requests, including transports outside the known
+        // provider classifier. Never persist query strings, cookies or bodies.
+        context.on('request', (request) => {
+            const url = new URL(request.url());
+            if (url.origin === new URL(baseUrl).origin) return;
+            const key = [request.method(), url.hostname, url.pathname].join(' ');
+            externalRequests.set(key, (externalRequests.get(key) ?? 0) + 1);
+        });
+    }
     await context.exposeBinding('__testbedCaptureClientTracking', (_source, detail) => {
         jsObservations.push({
             provider: detail.provider, layer: 'js_invocation', resource_kind: detail.resource_kind ?? 'event_transport',
@@ -55,8 +67,8 @@ try {
         metadata: metadata(browserVersion, options),
     });
     artifactDirectory = await prepareArtifacts(run.run_id);
-    await context.tracing.start({ screenshots: true, snapshots: true });
-    policy = new ControlledNetworkPolicy(options.blockingMode);
+    if (!options.metaValidation) await context.tracing.start({ screenshots: true, snapshots: true });
+    policy = new ControlledNetworkPolicy(options.blockingMode, options.metaValidation ? 'meta' : 'ga4');
     observer = new NetworkObserver(context, knownUuids, policy);
     await policy.install(context);
     const page = await context.newPage();
@@ -69,14 +81,26 @@ try {
     await writeJson(artifactDirectory, 'browser-observations.json', observations);
     run = await control.complete(run.run_id);
     const summary = summarize(run, browserVersion, events, observations, artifactDirectory, options);
+    if (options.metaValidation) {
+        const names = (await context.cookies(baseUrl)).map((cookie) => cookie.name);
+        summary.meta_cookies_present = { fbp: names.includes('_fbp'), fbc: names.includes('_fbc') };
+        summary.meta_loader_blocks = observations.filter((row) => row.layer === 'network' && row.provider === 'meta'
+            && row.resource_kind === 'script' && row.outcome === 'blocked_by_client').length;
+        summary.browser_validation_problems = metaBrowserProblems(events, observations, summary.external_requests, options.pilot);
+        if (options.pilot && Object.values(summary.meta_cookies_present).some(Boolean)) {
+            summary.browser_validation_problems.push('Unexpected Meta cookie in restricted pilot.');
+        }
+        if (summary.browser_validation_problems.length) process.exitCode = 1;
+    }
     await writeJson(artifactDirectory, 'run-summary.json', summary);
     console.log(JSON.stringify(summary, null, 2));
 } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = options.metaValidation ? 'Meta validation failed during the browser scenario or Laravel control request.'
+        : error instanceof Error ? error.message : String(error);
     const observations = collectedObservations();
     if (artifactDirectory) {
         await writeJson(artifactDirectory, 'browser-observations.json', observations);
-        if (context) {
+        if (context && !options.metaValidation) {
             const page = context.pages()[0];
             if (page) await page.screenshot({ path: join(artifactDirectory, 'failure.png'), fullPage: true }).catch(() => {});
         }
@@ -88,7 +112,7 @@ try {
     console.error(`Experiment failed: ${message}`);
     process.exitCode = 1;
 } finally {
-    if (context && artifactDirectory) await context.tracing.stop({ path: join(artifactDirectory, 'trace.zip') }).catch(() => {});
+    if (context && artifactDirectory && !options.metaValidation) await context.tracing.stop({ path: join(artifactDirectory, 'trace.zip') }).catch(() => {});
     await context?.close().catch(() => {});
     await browser?.close().catch(() => {});
 }
@@ -98,8 +122,18 @@ function collectedObservations() {
 }
 
 function parseArgs(args) {
+    const metaValidation = args.includes('--meta-validation');
+    const pilots = args.filter((arg) => arg.startsWith('--pilot='));
+    const pilot = pilots[0]?.slice('--pilot='.length);
+    if (pilots.length && (!metaValidation || pilots.length !== 1 || !['controlled', 'javascript_disabled'].includes(pilot))) {
+        throw new Error('Use validate:meta with one pilot condition, controlled or javascript_disabled.');
+    }
+    if (metaValidation && args.some((arg) => arg !== '--meta-validation' && !arg.startsWith('--tracking-mode=') && !arg.startsWith('--pilot='))) {
+        throw new Error('Meta validation accepts only --tracking-mode and --pilot. Conditions are fixed.');
+    }
     const value = (prefix, fallback) => args.find((arg) => arg.startsWith(prefix))?.slice(prefix.length) ?? fallback;
-    const trackingMode = value('--tracking-mode=', 'client_only');
+    const trackingMode = value('--tracking-mode=', pilot ? 'server_augmented' : 'client_only');
+    if (pilot && trackingMode !== 'server_augmented') throw new Error('Meta pilots require server augmentation.');
     if (!['client_only', 'server_augmented'].includes(trackingMode)) throw new Error('tracking mode must be client_only or server_augmented');
     const observationMs = Number(value('--observation-ms=', '10000'));
     if (!Number.isInteger(observationMs) || observationMs < 0 || observationMs > 60000) throw new Error('observation-ms must be an integer from 0 to 60000');
@@ -107,6 +141,13 @@ function parseArgs(args) {
     if (!['none', 'controlled'].includes(blockingMode)) throw new Error('blocking mode must be none or controlled');
     const privacyMode = value('--privacy-mode=', 'standard'); if (!['standard','javascript_disabled'].includes(privacyMode)) throw new Error('privacy-mode must be standard or javascript_disabled');
     const consentMode = value('--consent-mode=', 'full'); if (!['full','partial','none'].includes(consentMode)) throw new Error('consent-mode must be full, partial, or none');
+    if (metaValidation) {
+        return { metaValidation, pilot, trackingMode, observationMs, consentMode, headed: true,
+            blockingMode: pilot === 'controlled' ? 'controlled' : 'none',
+            privacyMode: pilot === 'javascript_disabled' ? 'javascript_disabled' : 'standard',
+            productSlug: 'testbed-wireless-headphones', batchId: null, conditionLabel: null, replication: null,
+            schedulePosition: null, collectionRole: 'engineering_validation', experimentFamily: 'meta_validation' };
+    }
     return { trackingMode, blockingMode, observationMs, privacyMode, consentMode, headed: args.includes('--headed'), productSlug: value('--product-slug=', 'testbed-wireless-headphones'), batchId: value('--batch-id=', null), conditionLabel: value('--condition-label=', null), replication: value('--replication=', null), schedulePosition: value('--schedule-position=', null), collectionRole: value('--collection-role=', null), experimentFamily: value('--experiment-family=', null) };
 }
 
@@ -116,7 +157,8 @@ function metadata(browserVersion, options) {
         architecture: process.arch, headed: options.headed, observation_window_ms: options.observationMs,
         product_slug: options.productSlug, privacy_mode: options.privacyMode, consent_mode: options.consentMode, consent_profile: consentProfile(options.consentMode), javascript_enabled: options.privacyMode !== 'javascript_disabled',
         service_workers: 'block', routing_enabled: true,
-        routing_policy: 'controlled-ga4-routing-v1', git_commit: git('rev-parse', 'HEAD'), git_dirty: git('status', '--porcelain') !== '',
+        routing_policy: options.metaValidation ? 'controlled-meta-routing-v1' : 'controlled-ga4-routing-v1',
+        meta_pilot: options.pilot, git_commit: git('rev-parse', 'HEAD'), git_dirty: git('status', '--porcelain') !== '',
         collection_batch_id: options.batchId, collection_role: options.collectionRole, condition_label: options.conditionLabel,
         experiment_family: options.experimentFamily,
         replication_index: options.replication === null ? null : Number(options.replication), schedule_position: options.schedulePosition === null ? null : Number(options.schedulePosition),
@@ -143,6 +185,9 @@ function summarize(run, browserVersion, events, observations, artifactDirectory,
         ga4_uuid_correlated_network_count: observations.filter((item) => item.provider === 'ga4' && item.layer === 'network' && item.resource_kind === 'event_transport' && item.ground_truth_event_id).length,
         unmatched_ga4_request_count: observations.filter((item) => item.provider === 'ga4' && item.layer === 'network' && item.resource_kind === 'event_transport' && !item.ground_truth_event_id).length,
         meta_network_event_request_count: count('meta', 'network', 'event_transport'),
+        meta_uuid_correlated_network_count: observations.filter((item) => item.provider === 'meta' && item.layer === 'network' && item.ground_truth_event_id).length,
+        ...(options.metaValidation ? { headed: options.headed, meta_pilot: options.pilot, external_requests: Object.fromEntries(externalRequests) } : {}),
+        experiment_family: options.experimentFamily, collection_role: options.collectionRole, observation_window_ms: options.observationMs,
         unmatched_tracker_request_count: observations.filter((item) => item.layer === 'network' && item.resource_kind === 'event_transport' && !item.ground_truth_event_id).length,
         artifact_directory: artifactDirectory,
     };

@@ -14,13 +14,10 @@ use App\Tracking\ServerTrackingEligibility;
 use App\Tracking\ClientTrackingPayloadFactory;
 use App\Tracking\Ga4ClientEventMapper;
 use App\Tracking\MetaClientEventMapper;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
 class ClientTrackingTest extends TestCase
 {
-    use RefreshDatabase;
-
     public function test_consent_profiles_are_exact_and_server_eligibility_remains_full_only(): void
     {
         $this->assertSame(['analytics_storage'=>'granted','ad_storage'=>'granted','ad_user_data'=>'granted','ad_personalization'=>'granted'], Ga4ConsentProfile::for('full'));

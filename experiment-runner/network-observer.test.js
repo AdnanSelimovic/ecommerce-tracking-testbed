@@ -5,6 +5,27 @@ import { NetworkObserver } from './network-observer.js';
 
 const eventId = '11111111-1111-4111-8111-111111111111';
 
+test('Meta matches only exact eid fields from URL or form data and retains distinct requests', () => {
+    const context = new EventEmitter();
+    const ids = [];
+    const observer = new NetworkObserver(context, ids);
+    for (const [query, body] of [
+        ['eid=' + eventId, null], ['', 'eid=' + eventId + '&cd%5Bcurrency%5D=EUR'],
+        ['dl=' + eventId, null], ['eid=' + eventId, 'eid=conflict'],
+    ]) {
+        const request = new FakeRequest('https://www.facebook.com/tr/?ev=Purchase&id=123&' + query);
+        request.postData = () => body;
+        context.emit('request', request);
+        context.emit('requestfinished', request);
+    }
+    ids.push(eventId);
+    const rows = observer.observations();
+    assert.deepEqual(rows.map((row) => row.ground_truth_event_id), [eventId, eventId, undefined, undefined]);
+    assert.equal(rows[0].provider_event_name, 'Purchase');
+    assert.equal(rows[0].metadata.pixel_id, '123');
+    assert.equal(rows[1].metadata.currency, 'EUR');
+});
+
 class FakeRequest {
     constructor(url = `https://www.google-analytics.com/g/collect?testbed_event_id=${eventId}`) {
         this.urlValue = url;

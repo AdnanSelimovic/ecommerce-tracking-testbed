@@ -12,7 +12,6 @@ class MetaClientEventMapper
         $params = array_filter([
             'value' => $payload->value,
             'currency' => $payload->currency,
-            'content_ids' => array_column($payload->items, 'item_id'),
             'content_type' => 'product',
             'contents' => array_map(static fn (array $item): array => [
                 'id' => $item['item_id'],

@@ -12,15 +12,12 @@ use App\Services\ExperimentRunContext;
 use App\Services\ExperimentRunManager;
 use App\Services\GroundTruthRecorder;
 use Illuminate\Database\QueryException;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use LogicException;
 use Tests\TestCase;
 
 class ExperimentRunLifecycleTest extends TestCase
 {
-    use RefreshDatabase;
-
     public function test_a_run_is_created_with_a_uuid_and_known_conditions(): void
     {
         $run = app(ExperimentRunManager::class)->create([

@@ -19,7 +19,7 @@ class ClientTrackingDelivery
 
     public function queueIfEligible(GroundTruthEvent $event): void
     {
-        if ($this->providersEnabled() && $this->eligibility->allows($event)) {
+        if ($this->eligibility->allows($event)) {
             $this->queue->queue($event);
         }
     }
@@ -27,7 +27,14 @@ class ClientTrackingDelivery
     /** @return array{config: array<string, array<string, bool|string|null>>, events: array<int, array<string, mixed>>} */
     public function pullBrowserBootstrap(): array
     {
+        $run = $this->context->current();
+        $ga4 = $run && TrackingProviders::allows($run, 'ga4') && config('tracking.ga4.enabled');
+        $meta = $run && TrackingProviders::allows($run, 'meta') && config('tracking.meta.enabled');
+
         $events = $this->queue->pull()
+            ->filter(fn (GroundTruthEvent $event) => ($ga4 || $meta)
+                && $this->eligibility->allowsRun($run) && $event->experiment_run_id === $run->id)
+            ->values()
             ->map(function (GroundTruthEvent $event): array {
                 $payload = $this->payloads->make($event);
 
@@ -46,22 +53,16 @@ class ClientTrackingDelivery
         return [
             'config' => [
                 'ga4' => [
-                    'enabled' => (bool) config('tracking.ga4.enabled'),
-                    'measurement_id' => config('tracking.ga4.measurement_id'),
-                    'consent' => Ga4ConsentProfile::for($this->context->current()?->consent_mode ?? 'none'),
+                    'enabled' => $ga4,
+                    'measurement_id' => $ga4 ? config('tracking.ga4.measurement_id') : null,
+                    'consent' => Ga4ConsentProfile::for($run?->consent_mode ?? 'none'),
                 ],
                 'meta' => [
-                    // Experiment 2 is intentionally GA4-only; preserve ordinary app behaviour otherwise.
-                    'enabled' => ($this->context->current()?->metadata['experiment_family'] ?? null) !== 'privacy_consent' && (bool) config('tracking.meta.enabled'),
-                    'pixel_id' => config('tracking.meta.pixel_id'),
+                    'enabled' => $meta,
+                    'pixel_id' => $meta ? config('tracking.meta.pixel_id') : null,
                 ],
             ],
             'events' => $events,
         ];
-    }
-
-    private function providersEnabled(): bool
-    {
-        return (bool) config('tracking.ga4.enabled') || (bool) config('tracking.meta.enabled');
     }
 }

@@ -14,8 +14,7 @@ return [
     ],
 
     'meta' => [
-        // Only the public Pixel ID is exposed to the browser. Access tokens
-        // belong exclusively to a future server-side milestone.
+        // Only the public Pixel ID is exposed to the browser.
         'pixel_id' => env('META_PIXEL_ID'),
         'enabled' => filled(env('META_PIXEL_ID')),
         'capi_access_token' => env('META_CAPI_ACCESS_TOKEN'),

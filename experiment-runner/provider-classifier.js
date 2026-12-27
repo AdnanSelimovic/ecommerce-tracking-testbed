@@ -21,7 +21,8 @@ export function classifyRequest(url) {
         if (rule.loaderHosts.includes(parsed.hostname) && rule.loaderPaths.some((path) => parsed.pathname.startsWith(path))) {
             return { provider, resourceKind: 'script' };
         }
-        if (rule.eventHosts.includes(parsed.hostname) && rule.eventPaths.some((path) => parsed.pathname.startsWith(path))) {
+        if (rule.eventHosts.includes(parsed.hostname) && rule.eventPaths.some((path) =>
+            provider === 'meta' ? parsed.pathname === path || parsed.pathname === path + '/' : parsed.pathname.startsWith(path))) {
             return { provider, resourceKind: 'event_transport' };
         }
     }

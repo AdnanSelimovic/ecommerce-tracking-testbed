@@ -8,12 +8,14 @@ use App\Models\ServerTrackingDispatch;
 use App\Tracking\Ga4ServerPayloadFactory;
 use App\Tracking\MetaServerPayloadFactory;
 use App\Tracking\RetryableTrackingException;
+use App\Tracking\TrackingProviders;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Http;
+use InvalidArgumentException;
 use Throwable;
 
 class DispatchServerTracking implements ShouldQueue
@@ -38,12 +40,20 @@ class DispatchServerTracking implements ShouldQueue
                 $url = config('tracking.ga4.server_endpoint').'?measurement_id='.rawurlencode($dispatch->target_id).'&api_secret='.rawurlencode(config('tracking.ga4.server_api_secret'));
                 $response = Http::connectTimeout(3)->timeout(10)->post($url, $payload);
             } else {
-                $payload = $meta->make($dispatch->groundTruthEvent, ($dispatch->request_context ?? []) + ['test_event_code' => config('tracking.meta.capi_test_event_code')]);
+                if (! config('tracking.meta.capi_enabled') || $dispatch->target_id !== config('tracking.meta.pixel_id')) {
+                    throw new InvalidArgumentException('Meta configuration missing or destination changed.');
+                }
+                $payload = $meta->make($dispatch->groundTruthEvent, $this->metaContext($dispatch));
                 $url = 'https://graph.facebook.com/'.($dispatch->api_version ?? config('tracking.meta.graph_api_version')).'/'.$dispatch->target_id.'/events';
-                $response = Http::connectTimeout(3)->timeout(10)->post($url, ['access_token' => config('tracking.meta.capi_access_token')] + $payload);
+                $response = Http::connectTimeout(3)->timeout(10)->withoutRedirecting()
+                    ->withToken(config('tracking.meta.capi_access_token'))->post($url, $payload);
             }
             $body = $response->json() ?? [];
-            $accepted = $dispatch->provider === 'ga4' ? $response->successful() : ($response->successful() && (($body['events_received'] ?? 0) >= 1));
+            if ($dispatch->provider === 'meta') {
+                $body = $this->metaEvidence(is_array($body) ? $body : []);
+            }
+            $accepted = $response->successful() && ($dispatch->provider === 'ga4'
+                || (($body['events_received'] ?? null) === 1 && ! isset($body['error'])));
             $outcome = $accepted ? 'endpoint_accepted' : (($response->status() === 429 || $response->status() >= 500) ? 'http_error' : 'provider_rejected');
             $attempt->update(['finished_at' => now(), 'latency_ms' => (int) ((microtime(true) - $started) * 1000), 'http_status' => $response->status(), 'outcome' => $outcome, 'response_payload' => $body]);
             $dispatch->update(['request_payload' => $payload, 'response_payload' => $body, 'last_http_status' => $response->status(), 'status' => $accepted ? ServerTrackingDispatchStatus::EndpointAccepted : ServerTrackingDispatchStatus::Failed, 'accepted_at' => $accepted ? now() : null, 'failed_at' => $accepted ? null : now()]);
@@ -51,9 +61,68 @@ class DispatchServerTracking implements ShouldQueue
         } catch (RetryableTrackingException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
+            if ($dispatch->provider === 'meta') {
+                // Never persist or rethrow a transport exception containing request details.
+                $invalid = $exception instanceof InvalidArgumentException;
+                $message = $invalid ? 'Invalid Meta payload or configuration.' : 'Meta delivery failed.';
+                $attempt->update(['finished_at' => now(), 'latency_ms' => (int) ((microtime(true) - $started) * 1000),
+                    'outcome' => $invalid ? 'invalid_payload' : 'connection_error', 'error_message' => $message]);
+                $dispatch->update(['status' => ServerTrackingDispatchStatus::Failed, 'failed_at' => now(),
+                    'last_error_code' => class_basename($exception), 'last_error_message' => $message]);
+                if ($invalid) {
+                    return;
+                }
+                throw new RetryableTrackingException($message);
+            }
             $attempt->update(['finished_at' => now(), 'latency_ms' => (int) ((microtime(true) - $started) * 1000), 'outcome' => 'connection_error', 'error_message' => $exception->getMessage()]);
             $dispatch->update(['status' => ServerTrackingDispatchStatus::Failed, 'failed_at' => now(), 'last_error_code' => class_basename($exception), 'last_error_message' => $exception->getMessage()]);
             throw $exception;
         }
+    }
+
+    private function metaContext(ServerTrackingDispatch $dispatch): array
+    {
+        $context = $dispatch->request_context ?? [];
+        if (TrackingProviders::metaPilot($dispatch->groundTruthEvent->experimentRun)) {
+            return $context;
+        }
+        // A new browser has no Pixel cookie on its first GET. Validation drains
+        // after the funnel, when the same session has returned Pixel's cookie.
+        if (! isset($context['fbp']) && TrackingProviders::metaValidation($dispatch->groundTruthEvent->experimentRun)) {
+            $later = ServerTrackingDispatch::where('experiment_run_id', $dispatch->experiment_run_id)
+                ->where('provider', 'meta')->where('id', '>', $dispatch->id)
+                ->whereNotNull('request_context->fbp')->oldest('id')->first();
+            if ($later) {
+                $context['fbp'] = $later->request_context['fbp'];
+            }
+        }
+
+        return $context;
+    }
+
+    private function metaEvidence(array $body): array
+    {
+        // Retain numeric diagnostics and trace references only. Provider error
+        // text and messages can echo credentials or submitted parameters.
+        $evidence = [];
+        if (is_int($body['events_received'] ?? null)) {
+            $evidence['events_received'] = $body['events_received'];
+        }
+        if (is_array($body['messages'] ?? null)) {
+            $evidence['message_count'] = count($body['messages']);
+        }
+        if (isset($body['error'])) {
+            $evidence['error'] = array_filter([
+                'code' => $body['error']['code'] ?? null,
+                'error_subcode' => $body['error']['error_subcode'] ?? null,
+            ], 'is_int');
+        }
+        $trace = $body['fbtrace_id'] ?? $body['error']['fbtrace_id'] ?? null;
+        if (is_string($trace) && preg_match('/^[a-zA-Z0-9_-]{1,100}$/D', $trace)
+            && ! str_contains($trace, config('tracking.meta.capi_access_token'))) {
+            $evidence['fbtrace_id'] = $trace;
+        }
+
+        return $evidence;
     }
 }

@@ -31,9 +31,14 @@ function initialiseMeta({ pixel_id: pixelId }) {
     if (!window.fbq.queue) {
         window.fbq.queue = [];
     }
+    window._fbq ||= window.fbq;
     window.fbq.push = window.fbq;
     window.fbq.loaded = true;
     window.fbq.version = '2.0';
+    window.fbq('set', 'autoConfig', false, pixelId);
+    // The downloaded Pixel configuration may still opt into a managed gateway.
+    // Only Laravel should submit server events in this testbed.
+    window.fbq('skipOpenbridge', pixelId);
     window.fbq('init', pixelId);
 
     const script = document.createElement('script');

@@ -5,13 +5,10 @@ namespace Tests\Feature;
 use App\Enums\GroundTruthEventName;
 use App\Models\GroundTruthEvent;
 use App\Models\Product;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
 class CartTest extends TestCase
 {
-    use RefreshDatabase;
-
     public function test_a_product_can_be_added_to_the_cart(): void
     {
         $product = Product::factory()->create(['price_minor' => 8450]);

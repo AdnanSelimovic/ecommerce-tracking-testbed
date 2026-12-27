@@ -3,10 +3,12 @@ import { classifyRequest } from './provider-classifier.js';
 /**
  * Fixed routing infrastructure for both final browser conditions.
  * Playwright routing disables HTTP cache, so the control condition routes and
- * continues every request while the controlled condition aborts GA4 only.
+ * continues every request. Existing GA4 collections retain their default.
  */
 export class ControlledNetworkPolicy {
-    constructor(blockingMode) {
+    constructor(blockingMode, provider = 'ga4') {
+        if (!['ga4', 'meta'].includes(provider)) throw new Error('Unsupported blocking target');
+        this.provider = provider;
         if (!['none', 'controlled'].includes(blockingMode)) {
             throw new Error('blocking mode must be none or controlled');
         }
@@ -21,7 +23,7 @@ export class ControlledNetworkPolicy {
     async handle(route) {
         const request = route.request();
         const classification = classifyRequest(request.url());
-        if (this.blockingMode === 'controlled' && classification?.provider === 'ga4') {
+        if (this.blockingMode === 'controlled' && classification?.provider === this.provider) {
             this.blockedRequests.add(request);
             await route.abort('blockedbyclient');
             return 'block';

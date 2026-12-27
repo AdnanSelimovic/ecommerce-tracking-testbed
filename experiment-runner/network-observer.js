@@ -55,6 +55,19 @@ export class NetworkObserver {
 
     observations() {
         return this.records.map(({ base, rawUrl, rawPostData }) => {
+            if (base.provider === 'meta' && base.resource_kind === 'event_transport') {
+                const params = new URL(rawUrl).searchParams;
+                for (const [key, value] of new URLSearchParams(rawPostData ?? '')) params.append(key, value);
+                const ids = [...new Set(params.getAll('eid'))];
+                const match = ids.length === 1 && this.knownUuids.includes(ids[0]);
+                return {
+                    ...base, provider_event_name: params.get('ev'),
+                    metadata: { ...base.metadata, pixel_id: params.get('id'), timestamp_ms: params.get('ts'),
+                        value: params.get('cd[value]'), currency: params.get('cd[currency]'),
+                        contents: params.get('cd[contents]'), num_items: params.get('cd[num_items]') },
+                    ...(match ? { ground_truth_event_id: ids[0], correlation_method: 'embedded_event_uuid' } : {}),
+                };
+            }
             const matches = base.resource_kind === 'event_transport'
                 ? findKnownUuids(rawUrl, rawPostData, this.knownUuids) : [];
             if (matches.length === 1) return { ...base, ground_truth_event_id: matches[0], correlation_method: 'embedded_event_uuid' };

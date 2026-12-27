@@ -7,13 +7,10 @@ use App\Enums\OrderStatus;
 use App\Models\GroundTruthEvent;
 use App\Models\Order;
 use App\Models\Product;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
 class CheckoutTest extends TestCase
 {
-    use RefreshDatabase;
-
     private function fillCart(): array
     {
         $a = Product::factory()->create(['price_minor' => 12900]);

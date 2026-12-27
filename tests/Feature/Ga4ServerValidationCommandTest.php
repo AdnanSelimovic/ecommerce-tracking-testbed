@@ -6,14 +6,11 @@ use App\Enums\ExperimentRunStatus;
 use App\Enums\GroundTruthEventName;
 use App\Models\ExperimentRun;
 use App\Models\GroundTruthEvent;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
 class Ga4ServerValidationCommandTest extends TestCase
 {
-    use RefreshDatabase;
-
     public function test_empty_validation_messages_are_successful(): void
     {
         Http::fake(['*' => Http::response(['validationMessages' => []], 200)]);

@@ -9,15 +9,12 @@ use App\Models\BrowserTrackingObservation;
 use App\Models\ExperimentRun;
 use App\Models\GroundTruthEvent;
 use App\Services\ExperimentRunContext;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\TestCase;
 
 class ResearchAutomationApiTest extends TestCase
 {
-    use RefreshDatabase;
-
     public function test_local_bootstrap_creates_a_csrf_capable_session(): void
     {
         $this->getJson(route('research.automation.bootstrap'))

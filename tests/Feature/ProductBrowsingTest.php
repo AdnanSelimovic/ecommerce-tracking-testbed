@@ -5,13 +5,10 @@ namespace Tests\Feature;
 use App\Enums\GroundTruthEventName;
 use App\Models\GroundTruthEvent;
 use App\Models\Product;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
 class ProductBrowsingTest extends TestCase
 {
-    use RefreshDatabase;
-
     public function test_active_products_are_listed(): void
     {
         $active = Product::factory()->create(['name' => 'Visible Product']);

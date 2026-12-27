@@ -46,6 +46,29 @@ class ResearchAutomationController extends Controller
         ])->validate();
         $this->ensureMetadataIsBounded($attributes['metadata'] ?? null);
 
+        $metadata = $attributes['metadata'] ?? [];
+        $pilot = $metadata['meta_pilot'] ?? null;
+        if ($pilot !== null) {
+            abort_unless(($metadata['experiment_family'] ?? null) === 'meta_validation'
+                && in_array($pilot, ['controlled', 'javascript_disabled'], true)
+                && ($metadata['headed'] ?? null) === true
+                && ($metadata['routing_policy'] ?? null) === 'controlled-meta-routing-v1'
+                && ($metadata['javascript_enabled'] ?? null) === ($pilot !== 'javascript_disabled')
+                && $attributes['browser'] === 'chromium'
+                && $attributes['tracking_mode'] === 'server_augmented', 422, 'Invalid Meta pilot.');
+        }
+        if (($metadata['experiment_family'] ?? null) === 'meta_validation') {
+            abort_unless(($metadata['collection_role'] ?? null) === 'engineering_validation'
+                && ! isset($metadata['collection_batch_id'])
+                && ($metadata['observation_window_ms'] ?? null) === 10000
+                && $attributes['blocking_mode'] === ($pilot === 'controlled' ? 'controlled' : 'none')
+                && $attributes['privacy_mode'] === ($pilot === 'javascript_disabled' ? 'javascript_disabled' : 'standard')
+                && $attributes['consent_mode'] === 'full', 422, 'Invalid Meta validation conditions.');
+            abort_unless(config('tracking.meta.enabled') && ($attributes['tracking_mode'] === 'client_only'
+                || (config('tracking.meta.capi_enabled') && filled(config('tracking.meta.capi_test_event_code')))),
+                422, 'Meta validation configuration is incomplete.');
+        }
+
         $run = $runs->start($runs->create($attributes));
         $context->bind($run);
 
