@@ -23,6 +23,11 @@ class TrackingCoordinator
             'event_source_url' => $this->request->url(),
         ]);
         if (TrackingProviders::metaPilot($event->experimentRun)) {
+            // Pixel may set its normal cookies. Keep them out of this pilot's
+            // persisted request context, even on later funnel requests.
+            if ($event->experimentRun->metadata['meta_pilot'] === 'unblocked') {
+                unset($context['fbp'], $context['fbc']);
+            }
             // Local WAMP pilots only. Never forward proxy headers, a public
             // address or a substitute if the request did not arrive locally.
             $peer = $this->request->server('REMOTE_ADDR');

@@ -53,8 +53,23 @@ export class NetworkObserver {
         this.records.push({ base, rawUrl: request.url(), rawPostData: postData });
     }
 
-    observations() {
+    observations(ga4Destination = null) {
         return this.records.map(({ base, rawUrl, rawPostData }) => {
+            // Only the new GA4 control requires a single explicit event
+            // parameter. Keep historical collector correlation unchanged.
+            if (ga4Destination !== null && base.provider === 'ga4' && base.resource_kind === 'event_transport') {
+                const params = new URL(rawUrl).searchParams;
+                for (const line of (rawPostData ?? '').split(/\r?\n/)) {
+                    for (const [key, value] of new URLSearchParams(line)) params.append(key, value);
+                }
+                const ids = params.getAll('ep.testbed_event_id');
+                const match = ids.length === 1 && this.knownUuids.includes(ids[0]);
+                return {
+                    ...base, provider_event_name: params.getAll('en').length === 1 ? params.get('en') : null,
+                    metadata: { destination_matches: !!ga4Destination && params.getAll('tid').length === 1 && params.get('tid') === ga4Destination },
+                    ...(match ? { ground_truth_event_id: ids[0], correlation_method: 'embedded_event_uuid' } : {}),
+                };
+            }
             if (base.provider === 'meta' && base.resource_kind === 'event_transport') {
                 const params = new URL(rawUrl).searchParams;
                 for (const [key, value] of new URLSearchParams(rawPostData ?? '')) params.append(key, value);

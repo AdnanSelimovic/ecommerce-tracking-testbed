@@ -7,6 +7,7 @@ use App\Models\ExperimentRun;
 use App\Models\GroundTruthEvent;
 use App\Services\ExperimentRunContext;
 use App\Services\ExperimentRunManager;
+use App\Tracking\TrackingProviders;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
@@ -50,23 +51,39 @@ class ResearchAutomationController extends Controller
         $pilot = $metadata['meta_pilot'] ?? null;
         if ($pilot !== null) {
             abort_unless(($metadata['experiment_family'] ?? null) === 'meta_validation'
-                && in_array($pilot, ['controlled', 'javascript_disabled'], true)
+                && in_array($pilot, TrackingProviders::META_PILOTS, true)
                 && ($metadata['headed'] ?? null) === true
                 && ($metadata['routing_policy'] ?? null) === 'controlled-meta-routing-v1'
                 && ($metadata['javascript_enabled'] ?? null) === ($pilot !== 'javascript_disabled')
                 && $attributes['browser'] === 'chromium'
                 && $attributes['tracking_mode'] === 'server_augmented', 422, 'Invalid Meta pilot.');
         }
-        if (($metadata['experiment_family'] ?? null) === 'meta_validation') {
+        $ga4Validation = ($metadata['experiment_family'] ?? null) === 'ga4_validation';
+        if ($ga4Validation || $pilot === 'unblocked') {
+            abort_unless(($metadata['headed'] ?? null) === true
+                && ($metadata['javascript_enabled'] ?? null) === true
+                && ($metadata['routing_enabled'] ?? null) === true
+                && ($metadata['service_workers'] ?? null) === 'block'
+                && $attributes['browser'] === 'chromium', 422, 'Invalid engineering browser settings.');
+        }
+        if ($ga4Validation || ($metadata['experiment_family'] ?? null) === 'meta_validation') {
             abort_unless(($metadata['collection_role'] ?? null) === 'engineering_validation'
                 && ! isset($metadata['collection_batch_id'])
                 && ($metadata['observation_window_ms'] ?? null) === 10000
                 && $attributes['blocking_mode'] === ($pilot === 'controlled' ? 'controlled' : 'none')
                 && $attributes['privacy_mode'] === ($pilot === 'javascript_disabled' ? 'javascript_disabled' : 'standard')
-                && $attributes['consent_mode'] === 'full', 422, 'Invalid Meta validation conditions.');
-            abort_unless(config('tracking.meta.enabled') && ($attributes['tracking_mode'] === 'client_only'
-                || (config('tracking.meta.capi_enabled') && filled(config('tracking.meta.capi_test_event_code')))),
-                422, 'Meta validation configuration is incomplete.');
+                && $attributes['consent_mode'] === 'full', 422, 'Invalid engineering validation conditions.');
+            if ($ga4Validation) {
+                abort_unless(($metadata['routing_policy'] ?? null) === 'controlled-ga4-routing-v1'
+                    && config('tracking.ga4.enabled') && ($attributes['tracking_mode'] === 'client_only'
+                        || (config('tracking.ga4.server_enabled')
+                            && config('tracking.ga4.measurement_id') !== config('tracking.ga4.server_measurement_id'))),
+                    422, 'GA4 validation requires the configured, distinct streams.');
+            } else {
+                abort_unless(config('tracking.meta.enabled') && ($attributes['tracking_mode'] === 'client_only'
+                    || (config('tracking.meta.capi_enabled') && filled(config('tracking.meta.capi_test_event_code')))),
+                    422, 'Meta validation configuration is incomplete.');
+            }
         }
 
         $run = $runs->start($runs->create($attributes));

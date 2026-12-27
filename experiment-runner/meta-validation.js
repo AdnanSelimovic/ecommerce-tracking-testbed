@@ -10,7 +10,7 @@ export function metaBrowserProblems(events, observations, externalRequests, pilo
     if (events.length !== 4 || new Set(events.map((event) => event.event_id)).size !== 4) {
         problems.push('Expected four distinct ground-truth events.');
     }
-    if (pilot) {
+    if (pilot === 'controlled' || pilot === 'javascript_disabled') {
         if (!funnel.every(([name], i) => events[i]?.event_name === name)) problems.push('Unexpected event sequence.');
         if (pilot === 'javascript_disabled') {
             if (observations.length || Object.keys(externalRequests).length) problems.push('Unexpected browser traffic with JavaScript disabled.');

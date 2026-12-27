@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { metaBrowserProblems } from './meta-validation.js';
+import { unblockedProblems } from './unblocked-validation.js';
 
 test('browser validation detects missing, duplicate, misnamed and gateway traffic', () => {
     const names = ['ViewContent', 'AddToCart', 'InitiateCheckout', 'Purchase'];
@@ -24,6 +25,18 @@ test('browser validation detects missing, duplicate, misnamed and gateway traffi
     assert.deepEqual(metaBrowserProblems(events, [], {}, 'javascript_disabled'), []);
     assert.ok(metaBrowserProblems(events, blocked, loaders, 'javascript_disabled').length);
     assert.deepEqual(metaBrowserProblems(events, rows, requests), []);
+    assert.deepEqual(metaBrowserProblems(events, rows, requests, 'unblocked'), []);
+    assert.ok(metaBrowserProblems(events, blocked, loaders, 'unblocked').length);
+    const summary = {
+        meta_config_responses: Array(4).fill({ status: 200, matches: true }), meta_cookies_present: { fbp: true },
+        external_requests: { ...requests, ...loaders, 'GET connect.facebook.net /signals/config/:pixel': 4 },
+    };
+    const withLoaders = [...rows, ...Array(4).fill({ provider: 'meta', layer: 'network', resource_kind: 'script', outcome: 'finished', response_status: 200 })];
+    assert.deepEqual(unblockedProblems('meta', events, withLoaders, summary, '123'), []);
+    const extra = { ...summary, external_requests: { ...summary.external_requests, 'GET connect.facebook.net /other': 1 } };
+    assert.ok(unblockedProblems('meta', events, withLoaders, extra, '123').length);
+    assert.ok(unblockedProblems('meta', events, withLoaders, summary, '456').length);
+    assert.ok(unblockedProblems('meta', events, rows, summary, '123').length);
     assert.ok(metaBrowserProblems(events, rows.slice(1), requests).length);
     assert.ok(metaBrowserProblems(events, [...rows, rows[1]], requests).length);
     assert.ok(metaBrowserProblems(events, rows, { ...requests, 'POST gateway.test /events': 1 }).length);

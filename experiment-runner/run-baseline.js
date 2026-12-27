@@ -9,10 +9,14 @@ import { prepareArtifacts, writeJson } from './artifacts.js';
 import { runScenario } from './scenario.js';
 import { consentProfile } from './privacy-consent.js';
 import { metaBrowserProblems } from './meta-validation.js';
+import { ga4ControlCounts, unblockedProblems } from './unblocked-validation.js';
 
 const require = createRequire(import.meta.url);
 const playwrightVersion = require('@playwright/test/package.json').version;
 const options = parseArgs(process.argv.slice(2));
+const validation = options.metaValidation || options.ga4Validation;
+const destinations = new Set();
+const configResponses = [];
 const baseUrl = (process.env.EXPERIMENT_BASE_URL ?? 'http://ecommerce-tracking.test').replace(/\/$/, '');
 let browser;
 let context;
@@ -30,17 +34,25 @@ try {
     browser = await chromium.launch({ headless: !options.headed });
     const browserVersion = browser.version();
     context = await browser.newContext({ serviceWorkers: 'block', javaScriptEnabled: options.privacyMode !== 'javascript_disabled' }); // A new, non-persistent context is one ExperimentRun.
-    if (options.metaValidation) {
+    if (validation) {
         // Count even pending requests, including transports outside the known
         // provider classifier. Never persist query strings, cookies or bodies.
         context.on('request', (request) => {
             const url = new URL(request.url());
             if (url.origin === new URL(baseUrl).origin) return;
-            const key = [request.method(), url.hostname, url.pathname].join(' ');
+            const path = url.pathname.replace(/^\/signals\/config\/[^/]+/, '/signals/config/:pixel');
+            const key = [request.method(), url.hostname, path].join(' ');
             externalRequests.set(key, (externalRequests.get(key) ?? 0) + 1);
+        });
+        context.on('response', (response) => {
+            const url = new URL(response.url());
+            if (url.hostname === 'connect.facebook.net' && url.pathname.startsWith('/signals/config/')) {
+                configResponses.push({ status: response.status(), matches: destinations.has(url.pathname.split('/')[3]) });
+            }
         });
     }
     await context.exposeBinding('__testbedCaptureClientTracking', (_source, detail) => {
+        if (validation && detail.destination) destinations.add(detail.destination);
         jsObservations.push({
             provider: detail.provider, layer: 'js_invocation', resource_kind: detail.resource_kind ?? 'event_transport',
             ground_truth_event_id: detail.ground_truth_event_id, canonical_event_name: detail.canonical_event_name,
@@ -48,16 +60,18 @@ try {
             metadata: { page_url: detail.page_url },
         });
     });
-    await context.addInitScript(() => {
+    await context.addInitScript((checkDestination) => {
         window.addEventListener('testbed:client-tracking-dispatch', (event) => {
-            window.__testbedCaptureClientTracking({ ...event.detail, page_url: window.location.href });
+            const config = checkDestination && window.testbedClientTracking?.config[event.detail.provider];
+            const destination = config?.pixel_id ?? config?.measurement_id;
+            window.__testbedCaptureClientTracking({ ...event.detail, destination, page_url: window.location.href });
         });
         window.addEventListener('testbed:client-tracking-loader', (event) => {
             window.__testbedCaptureClientTracking({
                 ...event.detail, page_url: window.location.href, resource_kind: 'script',
             });
         });
-    });
+    }, Boolean(validation));
     control = new LaravelControl(context.request, baseUrl);
     await control.bootstrap();
     run = await control.createRun({
@@ -67,7 +81,7 @@ try {
         metadata: metadata(browserVersion, options),
     });
     artifactDirectory = await prepareArtifacts(run.run_id);
-    if (!options.metaValidation) await context.tracing.start({ screenshots: true, snapshots: true });
+    if (!validation) await context.tracing.start({ screenshots: true, snapshots: true });
     policy = new ControlledNetworkPolicy(options.blockingMode, options.metaValidation ? 'meta' : 'ga4');
     observer = new NetworkObserver(context, knownUuids, policy);
     await policy.install(context);
@@ -87,20 +101,28 @@ try {
         summary.meta_loader_blocks = observations.filter((row) => row.layer === 'network' && row.provider === 'meta'
             && row.resource_kind === 'script' && row.outcome === 'blocked_by_client').length;
         summary.browser_validation_problems = metaBrowserProblems(events, observations, summary.external_requests, options.pilot);
-        if (options.pilot && Object.values(summary.meta_cookies_present).some(Boolean)) {
+        if (['controlled', 'javascript_disabled'].includes(options.pilot) && Object.values(summary.meta_cookies_present).some(Boolean)) {
             summary.browser_validation_problems.push('Unexpected Meta cookie in restricted pilot.');
         }
-        if (summary.browser_validation_problems.length) process.exitCode = 1;
     }
+    if (options.ga4Validation || options.pilot === 'unblocked') {
+        summary.meta_config_responses = configResponses;
+        const provider = options.ga4Validation ? 'ga4' : 'meta';
+        summary.browser_validation_problems = [
+            ...(summary.browser_validation_problems ?? []),
+            ...unblockedProblems(provider, events, observations, summary, destination()),
+        ];
+    }
+    if (summary.browser_validation_problems?.length) process.exitCode = 1;
     await writeJson(artifactDirectory, 'run-summary.json', summary);
     console.log(JSON.stringify(summary, null, 2));
 } catch (error) {
-    const message = options.metaValidation ? 'Meta validation failed during the browser scenario or Laravel control request.'
+    const message = validation ? 'Engineering validation failed during the browser scenario or Laravel control request.'
         : error instanceof Error ? error.message : String(error);
     const observations = collectedObservations();
     if (artifactDirectory) {
         await writeJson(artifactDirectory, 'browser-observations.json', observations);
-        if (context && !options.metaValidation) {
+        if (context && !validation) {
             const page = context.pages()[0];
             if (page) await page.screenshot({ path: join(artifactDirectory, 'failure.png'), fullPage: true }).catch(() => {});
         }
@@ -112,21 +134,29 @@ try {
     console.error(`Experiment failed: ${message}`);
     process.exitCode = 1;
 } finally {
-    if (context && artifactDirectory && !options.metaValidation) await context.tracing.stop({ path: join(artifactDirectory, 'trace.zip') }).catch(() => {});
+    if (context && artifactDirectory && !validation) await context.tracing.stop({ path: join(artifactDirectory, 'trace.zip') }).catch(() => {});
     await context?.close().catch(() => {});
     await browser?.close().catch(() => {});
 }
 
+function destination() {
+    return destinations.size === 1 ? [...destinations][0] : '';
+}
+
 function collectedObservations() {
-    return [...jsObservations, ...(observer?.observations() ?? [])];
+    return [...jsObservations, ...(observer?.observations(options.ga4Validation ? destination() : null) ?? [])];
 }
 
 function parseArgs(args) {
     const metaValidation = args.includes('--meta-validation');
+    const ga4Validation = args.includes('--ga4-validation');
+    if (ga4Validation && args.some((arg) => arg !== '--ga4-validation' && !arg.startsWith('--tracking-mode='))) {
+        throw new Error('GA4 validation accepts only --tracking-mode. Conditions are fixed.');
+    }
     const pilots = args.filter((arg) => arg.startsWith('--pilot='));
     const pilot = pilots[0]?.slice('--pilot='.length);
-    if (pilots.length && (!metaValidation || pilots.length !== 1 || !['controlled', 'javascript_disabled'].includes(pilot))) {
-        throw new Error('Use validate:meta with one pilot condition, controlled or javascript_disabled.');
+    if (pilots.length && (!metaValidation || pilots.length !== 1 || !['controlled', 'javascript_disabled', 'unblocked'].includes(pilot))) {
+        throw new Error('Select one Meta pilot condition, unblocked, controlled or javascript_disabled.');
     }
     if (metaValidation && args.some((arg) => arg !== '--meta-validation' && !arg.startsWith('--tracking-mode=') && !arg.startsWith('--pilot='))) {
         throw new Error('Meta validation accepts only --tracking-mode and --pilot. Conditions are fixed.');
@@ -141,12 +171,12 @@ function parseArgs(args) {
     if (!['none', 'controlled'].includes(blockingMode)) throw new Error('blocking mode must be none or controlled');
     const privacyMode = value('--privacy-mode=', 'standard'); if (!['standard','javascript_disabled'].includes(privacyMode)) throw new Error('privacy-mode must be standard or javascript_disabled');
     const consentMode = value('--consent-mode=', 'full'); if (!['full','partial','none'].includes(consentMode)) throw new Error('consent-mode must be full, partial, or none');
-    if (metaValidation) {
-        return { metaValidation, pilot, trackingMode, observationMs, consentMode, headed: true,
+    if (metaValidation || ga4Validation) {
+        return { metaValidation, ga4Validation, pilot, trackingMode, observationMs, consentMode, headed: true,
             blockingMode: pilot === 'controlled' ? 'controlled' : 'none',
             privacyMode: pilot === 'javascript_disabled' ? 'javascript_disabled' : 'standard',
             productSlug: 'testbed-wireless-headphones', batchId: null, conditionLabel: null, replication: null,
-            schedulePosition: null, collectionRole: 'engineering_validation', experimentFamily: 'meta_validation' };
+            schedulePosition: null, collectionRole: 'engineering_validation', experimentFamily: metaValidation ? 'meta_validation' : 'ga4_validation' };
     }
     return { trackingMode, blockingMode, observationMs, privacyMode, consentMode, headed: args.includes('--headed'), productSlug: value('--product-slug=', 'testbed-wireless-headphones'), batchId: value('--batch-id=', null), conditionLabel: value('--condition-label=', null), replication: value('--replication=', null), schedulePosition: value('--schedule-position=', null), collectionRole: value('--collection-role=', null), experimentFamily: value('--experiment-family=', null) };
 }
@@ -178,7 +208,9 @@ function summarize(run, browserVersion, events, observations, artifactDirectory,
         ground_truth_event_count: events.length, ground_truth_event_names: events.map((event) => event.event_name), ga4_js_invocation_count: count('ga4', 'js_invocation', 'event_transport'),
         meta_js_invocation_count: count('meta', 'js_invocation', 'event_transport'),
         ga4_network_event_request_count: count('ga4', 'network', 'event_transport'),
-        ga4_loader_finished_count: observations.filter((item) => item.provider === 'ga4' && item.resource_kind === 'script' && item.outcome === 'finished').length,
+        ...(options.ga4Validation ? ga4ControlCounts(observations) : {
+            ga4_loader_finished_count: observations.filter((item) => item.provider === 'ga4' && item.resource_kind === 'script' && item.outcome === 'finished').length,
+        }),
         ga4_controlled_block_count: observations.filter((item) => item.provider === 'ga4' && item.outcome === 'blocked_by_client').length,
         ga4_loader_block_count: observations.filter((item) => item.provider === 'ga4' && item.resource_kind === 'script' && item.outcome === 'blocked_by_client').length,
         ga4_event_transport_block_count: observations.filter((item) => item.provider === 'ga4' && item.resource_kind === 'event_transport' && item.outcome === 'blocked_by_client').length,
@@ -186,7 +218,7 @@ function summarize(run, browserVersion, events, observations, artifactDirectory,
         unmatched_ga4_request_count: observations.filter((item) => item.provider === 'ga4' && item.layer === 'network' && item.resource_kind === 'event_transport' && !item.ground_truth_event_id).length,
         meta_network_event_request_count: count('meta', 'network', 'event_transport'),
         meta_uuid_correlated_network_count: observations.filter((item) => item.provider === 'meta' && item.layer === 'network' && item.ground_truth_event_id).length,
-        ...(options.metaValidation ? { headed: options.headed, meta_pilot: options.pilot, external_requests: Object.fromEntries(externalRequests) } : {}),
+        ...(validation ? { headed: options.headed, meta_pilot: options.pilot, external_requests: Object.fromEntries(externalRequests) } : {}),
         experiment_family: options.experimentFamily, collection_role: options.collectionRole, observation_window_ms: options.observationMs,
         unmatched_tracker_request_count: observations.filter((item) => item.layer === 'network' && item.resource_kind === 'event_transport' && !item.ground_truth_event_id).length,
         artifact_directory: artifactDirectory,

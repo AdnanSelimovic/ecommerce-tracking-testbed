@@ -34,11 +34,16 @@ class DispatchServerTracking implements ShouldQueue
         $attempt = ServerTrackingAttempt::create(['server_tracking_dispatch_id' => $dispatch->id, 'attempt_number' => $dispatch->attempt_count + 1, 'started_at' => now(), 'outcome' => 'processing']);
         $dispatch->update(['status' => ServerTrackingDispatchStatus::Processing, 'attempt_count' => $attempt->attempt_number, 'first_attempted_at' => $dispatch->first_attempted_at ?? now()]);
         $started = microtime(true);
+        $ga4Validation = $dispatch->provider === 'ga4' && TrackingProviders::ga4Validation($dispatch->groundTruthEvent->experimentRun);
         try {
             if ($dispatch->provider === 'ga4') {
+                if ($ga4Validation && (! config('tracking.ga4.server_enabled') || $dispatch->target_id !== config('tracking.ga4.server_measurement_id'))) {
+                    throw new InvalidArgumentException('GA4 validation destination changed.');
+                }
                 $payload = $ga4->make($dispatch->groundTruthEvent);
                 $url = config('tracking.ga4.server_endpoint').'?measurement_id='.rawurlencode($dispatch->target_id).'&api_secret='.rawurlencode(config('tracking.ga4.server_api_secret'));
-                $response = Http::connectTimeout(3)->timeout(10)->post($url, $payload);
+                $http = Http::connectTimeout(3)->timeout(10);
+                $response = ($ga4Validation ? $http->withoutRedirecting() : $http)->post($url, $payload);
             } else {
                 if (! config('tracking.meta.capi_enabled') || $dispatch->target_id !== config('tracking.meta.pixel_id')) {
                     throw new InvalidArgumentException('Meta configuration missing or destination changed.');
@@ -48,7 +53,7 @@ class DispatchServerTracking implements ShouldQueue
                 $response = Http::connectTimeout(3)->timeout(10)->withoutRedirecting()
                     ->withToken(config('tracking.meta.capi_access_token'))->post($url, $payload);
             }
-            $body = $response->json() ?? [];
+            $body = $ga4Validation ? [] : ($response->json() ?? []);
             if ($dispatch->provider === 'meta') {
                 $body = $this->metaEvidence(is_array($body) ? $body : []);
             }
@@ -61,10 +66,11 @@ class DispatchServerTracking implements ShouldQueue
         } catch (RetryableTrackingException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
-            if ($dispatch->provider === 'meta') {
+            if ($dispatch->provider === 'meta' || $ga4Validation) {
                 // Never persist or rethrow a transport exception containing request details.
                 $invalid = $exception instanceof InvalidArgumentException;
-                $message = $invalid ? 'Invalid Meta payload or configuration.' : 'Meta delivery failed.';
+                $provider = $ga4Validation ? 'GA4' : 'Meta';
+                $message = $invalid ? "Invalid {$provider} payload or configuration." : "{$provider} delivery failed.";
                 $attempt->update(['finished_at' => now(), 'latency_ms' => (int) ((microtime(true) - $started) * 1000),
                     'outcome' => $invalid ? 'invalid_payload' : 'connection_error', 'error_message' => $message]);
                 $dispatch->update(['status' => ServerTrackingDispatchStatus::Failed, 'failed_at' => now(),

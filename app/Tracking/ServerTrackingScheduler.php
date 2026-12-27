@@ -38,9 +38,13 @@ class ServerTrackingScheduler
             );
 
             if ($dispatch->wasRecentlyCreated) {
-                $queue = TrackingProviders::metaValidation($run) ? 'meta-validation' : 'tracking';
-                DispatchServerTracking::dispatch($dispatch->id)
-                    ->onQueue(TrackingProviders::metaPilot($run) ? 'meta-pilot' : $queue)->afterCommit();
+                $queue = match (true) {
+                    TrackingProviders::metaPilot($run) => 'meta-pilot',
+                    TrackingProviders::metaValidation($run) => 'meta-validation',
+                    TrackingProviders::ga4Validation($run) => 'ga4-validation',
+                    default => 'tracking',
+                };
+                DispatchServerTracking::dispatch($dispatch->id)->onQueue($queue)->afterCommit();
             }
         }
     }

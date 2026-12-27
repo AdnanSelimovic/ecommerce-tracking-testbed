@@ -54,9 +54,87 @@ class MetaValidationTest extends TestCase
             'metadata' => [
                 'experiment_family' => 'meta_validation', 'collection_role' => 'engineering_validation',
                 'meta_pilot' => $condition, 'observation_window_ms' => 10000, 'headed' => true,
+                'routing_enabled' => true, 'service_workers' => 'block',
                 'routing_policy' => 'controlled-meta-routing-v1', 'javascript_enabled' => $condition !== 'javascript_disabled',
             ],
         ];
+    }
+
+    public function test_unblocked_pilot_keeps_pixel_but_excludes_cookies_before_queueing_and_delivery(): void
+    {
+        Http::fake(['graph.facebook.com/*' => Http::response(['events_received' => 1])]);
+        $pilot = $this->pilot('unblocked');
+        $this->start(['blocking_mode' => 'controlled'] + $pilot)->assertUnprocessable();
+        $this->start($pilot)->assertCreated();
+        $product = Product::factory()->create();
+        $this->withServerVariables(['REMOTE_ADDR' => '::1'])->withHeader('User-Agent', 'Test browser');
+        $this->get(route('products.show', $product))->assertSee('"pixel_id":"12345"', false)->assertDontSee('G-EXCLUDED');
+        $this->withUnencryptedCookie('_fbp', self::COOKIE)->withUnencryptedCookie('_fbc', self::COOKIE)
+            ->post(route('cart.store'), ['product_id' => $product->id, 'quantity' => 1])->assertRedirect();
+        Queue::assertPushedOn('meta-pilot', DispatchServerTracking::class);
+        $this->assertSame(['meta', 'meta'], ServerTrackingDispatch::pluck('provider')->all());
+        foreach (ServerTrackingDispatch::all() as $dispatch) {
+            $this->assertArrayNotHasKey('fbp', $dispatch->request_context);
+            $this->assertArrayNotHasKey('fbc', $dispatch->request_context);
+            $this->deliver($dispatch);
+            $this->assertSame(['client_user_agent' => 'Test browser', 'client_ip_address' => '::1'],
+                $dispatch->refresh()->request_payload['data'][0]['user_data']);
+        }
+        Http::assertSentCount(2);
+    }
+
+    private function ga4Control(): array
+    {
+        $control = $this->pilot('unblocked');
+        unset($control['metadata']['meta_pilot']);
+        $control['metadata']['experiment_family'] = 'ga4_validation';
+        $control['metadata']['routing_policy'] = 'controlled-ga4-routing-v1';
+
+        return $control;
+    }
+
+    public function test_ga4_control_records_failed_attempt_without_leaking_transport_details(): void
+    {
+        $this->start($this->ga4Control())->assertCreated();
+        $this->get(route('products.show', Product::factory()->create()));
+        $dispatch = ServerTrackingDispatch::sole();
+        Http::fake(fn () => throw new \Illuminate\Http\Client\ConnectionException('private request details'));
+        try {
+            $this->deliver($dispatch);
+            $this->fail('Expected a retryable transport failure.');
+        } catch (RetryableTrackingException $error) {
+            $this->assertSame('GA4 delivery failed.', $error->getMessage());
+        }
+        $this->assertSame('failed', $dispatch->refresh()->status->value);
+        $this->assertSame('GA4 delivery failed.', $dispatch->last_error_message);
+        $attempt = $dispatch->attempts()->sole();
+        $this->assertSame('connection_error', $attempt->outcome);
+        $this->assertSame('GA4 delivery failed.', $attempt->error_message);
+        $this->assertNull($attempt->http_status);
+    }
+
+    public function test_ga4_controls_exclude_both_meta_channels_and_use_a_dedicated_queue(): void
+    {
+        $control = $this->ga4Control();
+        $this->start(['privacy_mode' => 'javascript_disabled'] + $control)->assertUnprocessable();
+        $product = Product::factory()->create();
+        foreach (['client_only', 'server_augmented'] as $mode) {
+            $this->start(['tracking_mode' => $mode] + $control)->assertCreated();
+            $this->get(route('products.show', $product))->assertSee('G-EXCLUDED')->assertSee('"pixel_id":null', false);
+            if ($mode === 'client_only') {
+                Queue::assertNothingPushed();
+                $this->assertDatabaseCount('server_tracking_dispatches', 0);
+            }
+        }
+        Queue::assertPushedOn('ga4-validation', DispatchServerTracking::class);
+        $dispatch = ServerTrackingDispatch::sole();
+        $this->assertSame('ga4', $dispatch->provider);
+        Http::fake(['*google-analytics.com*' => Http::response('', 204)]);
+        $this->deliver($dispatch);
+        $this->assertSame('endpoint_accepted', $dispatch->refresh()->status->value);
+        $this->assertSame($dispatch->groundTruthEvent->event_id, $dispatch->request_payload['events'][0]['params']['testbed_event_id']);
+        config(['tracking.ga4.server_measurement_id' => 'G-EXCLUDED']);
+        $this->start($control)->assertUnprocessable();
     }
 
     public function test_restricted_pilots_use_direct_local_peer_and_agent_only(): void
