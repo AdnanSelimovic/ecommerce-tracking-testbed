@@ -16,7 +16,9 @@ class ClientTrackingEligibility
     {
         return $run !== null
             && in_array($run->tracking_mode, ['client_only', 'server_augmented'], true)
-            && in_array($run->consent_mode, ['full', 'partial'], true);
+            && (TrackingProviders::comparative($run)
+                ? TrackingProviders::allows($run, $run->metadata['provider'] ?? '')
+                : in_array($run->consent_mode, ['full', 'partial'], true));
     }
 
     public function allows(GroundTruthEvent $event): bool

@@ -24,9 +24,9 @@ Artisan::command('research:export-comparative {batch}', function (string $batch,
     return $report['valid'] ? self::SUCCESS : self::FAILURE;
 })->purpose('Export and validate persisted comparative evidence without initiating delivery');
 
-Artisan::command('research:comparative-check {batch}', function (string $batch): int {
+Artisan::command('research:comparative-check {batch} {--experiment=}', function (string $batch): int {
     try {
-        $config = ComparativeProtocol::configuration();
+        $config = ComparativeProtocol::configuration($this->option('experiment'));
         $runs = ExperimentRun::where('metadata->collection_batch_id', $batch)->orderBy('id')->get();
         $this->line(json_encode($config + ['runs' => $runs->map(fn ($run) => [
             'id' => $run->run_id, 'position' => $run->metadata['schedule_position'] ?? null,

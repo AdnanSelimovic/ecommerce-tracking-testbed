@@ -30,11 +30,11 @@ final class ComparativeWorker
             $this->requireMatch(ComparativeProtocol::matches($run->getAttributes(), $m)
                 && $run->status->value === 'completed' && $m['collection_batch_id'] === $batch
                 && $m['schedule_position'] === $position
-                && $m['configuration'] === ComparativeProtocol::configuration()['fingerprint']);
+                && $m['configuration'] === ComparativeProtocol::configuration($m['experiment'] ?? null)['fingerprint']);
 
             $stage = 'ground_truth';
             $events = $run->groundTruthEvents()->orderBy('id')->get();
-            $spec = ComparativeProtocol::spec();
+            $spec = ComparativeProtocol::spec($m['experiment'] ?? null);
             $this->requireMatch($events->map(fn ($e) => $e->event_name->value)->all() === array_keys($spec['events'])
                 && $events->pluck('event_id')->unique()->count() === 4);
             $productId = Product::where('slug', $m['product_slug'])->sole()->id;
@@ -48,7 +48,11 @@ final class ComparativeWorker
 
             $stage = 'dispatch_ownership_or_payload';
             $dispatches = $this->dispatches($run);
-            $expected = $run->tracking_mode === 'server_augmented' ? $events->pluck('id')->all() : [];
+            $cell = $spec['conditions'][$m['condition_label']];
+            $expected = ComparativeProtocol::expectsServer($cell) ? $events->pluck('id')->all() : [];
+            if (! $expected && $dispatches->isNotEmpty()) {
+                $stage = 'unexpected_dispatch';
+            }
             $this->requireMatch($dispatches->pluck('ground_truth_event_id')->all() === $expected);
             $remaining = [];
             foreach ($dispatches as $i => $d) {

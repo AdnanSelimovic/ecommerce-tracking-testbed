@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { collect, parseArgs, schedule } from './collect-comparative.js';
-import { assessBrowser, digest, protocol, trafficKind } from './comparative-evidence.js';
+import { assessBrowser, digest, protocol, protocolFor, trafficKind } from './comparative-evidence.js';
 import { NetworkObserver } from './network-observer.js';
 import { ControlledNetworkPolicy } from './network-policy.js';
 
@@ -39,6 +39,88 @@ test('pilot and final have the frozen eight mappings, round balance and determin
     }
     const pairs = rows.slice(0, 64).flatMap((s, i) => i % 8 === 7 ? [] : [s.condition_label + rows[i + 1].condition_label]);
     assert.equal(new Set(pairs).size, 56);
+});
+
+test('expanded schedules balance positions and ordered pairs without changing v1', async () => {
+    const offline = new Proxy({ revision: () => build }, {
+        get(target, key) { assert.equal(key, 'revision'); return target[key]; },
+    });
+    for (const [experiment, width, dispatches] of [['e1', 12, 240], ['e2', 16, 200]]) {
+        const args = ['--batch-id=fixture', '--mode=final', '--experiment=' + experiment];
+        const batch = await collect([...args, '--dry-run'], offline);
+        assert.equal(batch.protocol_version, 2);
+        assert.equal(batch.fixed_conditions.experiment, experiment);
+        assert.deepEqual(batch, await collect([...args, '--dry-run'], offline));
+        const rows = batch.runs;
+        assert.equal(rows.length, 10 * width);
+        assert.equal(rows.filter(s => s.server_expectation === 'enabled').length * 4, dispatches);
+        assert.equal(schedule('pilot', experiment).length, width);
+        const pairs = new Set();
+        for (let i = 0; i < 10; i++) {
+            const round = rows.slice(i * width, (i + 1) * width);
+            assert.equal(new Set(round.map(s => s.condition_label)).size, width);
+            assert.equal(new Set(round.map(s => [s.provider, s.tracking_mode, s.blocking_mode,
+                s.javascript_enabled, s.consent_mode].join('/'))).size, width);
+            round.forEach((s, j) => {
+                assert.equal(s.schedule_position, i * width + j + 1);
+                assert.equal(s.replication_index, i + 1);
+                if (j) pairs.add(round[j - 1].condition_label + '/' + s.condition_label);
+            });
+        }
+        assert.equal(pairs.size, 10 * (width - 1));
+        for (let j = 0; j < width; j++) {
+            assert.equal(new Set(rows.filter((_, i) => i % width === j).map(s => s.condition_label)).size, 10);
+        }
+        if (experiment === 'e1') {
+            assert.equal(rows.filter(s => s.blocking_mode === 'actual').length, 40);
+            const missing = { revision: () => build, verifyExtension: () => { throw new Error('Package drift'); } };
+            await assert.rejects(collect([...args, '--execute'], missing), /Package drift/);
+            await assert.rejects(collect([...resume, '--experiment=e1'], missing), /Package drift/);
+        }
+    }
+    assert.throws(() => schedule('pilot', 'unknown'));
+});
+
+test('extension pre-route errors require positive evidence and verified activation', () => {
+    const context = new EventEmitter();
+    const policy = new ControlledNetworkPolicy('none', 'ga4');
+    const observer = new NetworkObserver(context, [], policy, true);
+    const req = { url: () => 'https://www.googletagmanager.com/gtag/js', method: () => 'GET',
+        postData: () => null, failure: () => ({ errorText: 'net::ERR_BLOCKED_BY_CLIENT' }) };
+    context.emit('request', req);
+    context.emit('requestfailed', req);
+    const [row] = observer.comparativeObservations('test');
+    assert.equal(row.outcome, 'failed');
+    assert.deepEqual(row.metadata, { blocking_mode: 'actual', before_route: true });
+    const spec = protocolFor('e1');
+    const evidence = { ...audit(1), routed_tracker: 0, profile_checks: 5, ubol_activation: spec.fixed.ubol_runtime_sha256 };
+    const check = (rows, config = evidence) => assessBrowser(spec.conditions.I, events, rows, config).issues;
+    assert.deepEqual(check([row]), []);
+    assert.ok(check([row], { ...evidence, profile_checks: 4 }).includes('browser_profile'));
+    assert.ok(check([row], { ...evidence, ubol_activation: 'absent' }).includes('browser_profile'));
+    assert.ok(check([{ ...row, failure_text: 'net::ERR_CONNECTION_RESET' }]).includes('extension_evidence'));
+    assert.ok(check([{ ...row, metadata: null }]).includes('instrumentation'));
+    assert.ok(assessBrowser(spec.conditions.A, events, [row], audit(1)).issues.includes('extension_evidence'));
+    assert.deepEqual(check([], { ...evidence, traffic: {} }), []);
+});
+
+test('planned silence still requires four pages and rejects loader activity or missing ground truth', () => {
+    for (const s of schedule('pilot', 'e2')) {
+        const allowed = s.consent_mode === 'full' || (s.provider === 'ga4' && s.consent_mode === 'partial');
+        assert.equal(s.server_expectation === 'enabled', allowed && s.tracking_mode === 'server_augmented');
+        const enabled = allowed && s.javascript_enabled;
+        assert.equal(s.browser_expectation === 'enabled', enabled);
+        const result = assessBrowser(s, events, [], audit(0));
+        assert.deepEqual(result.issues, []);
+        assert.equal(result.review.includes('invocation_count'), enabled);
+        if (enabled) continue;
+        assert.ok(assessBrowser(s, events.slice(1), [], audit(0)).issues.includes('ground_truth'));
+        assert.ok(assessBrowser(s, events, [], { ...audit(0), page_checks: 3 }).issues.includes('instrumentation'));
+        const row = { provider: s.provider, layer: 'network', resource_kind: 'script', outcome: 'finished' };
+        const issue = allowed ? 'javascript_disabled_activity' : 'browser_consent_violation';
+        assert.ok(assessBrowser(s, events, [row], audit(1)).issues.includes(issue));
+        assert.ok(assessBrowser(s, events, [], { ...audit(0), traffic: { meta_config: 1 } }).issues.includes(issue));
+    }
 });
 
 test('dry runs cannot access the filesystem root, database, browser or worker', async () => {
@@ -157,6 +239,27 @@ async function fixture() {
     const path = join(root, 'fixture', 'manifest.json');
     return { deps, runs, path, manifest: async () => JSON.parse(await readFile(path)) };
 }
+
+test('E2 collector propagates every treatment and refuses an unexpected or missing server dispatch', async () => {
+    const args = [...planned, '--experiment=e2'];
+    const { deps, runs } = await fixture();
+    const browser = deps.browser;
+    const server = deps.server;
+    deps.browser = async (slot, metadata, ...rest) => {
+        assert.equal(metadata.experiment, 'e2');
+        for (const key of ['javascript_enabled', 'privacy_mode', 'consent_mode']) assert.equal(metadata[key], slot[key]);
+        return browser(slot, metadata, ...rest);
+    };
+    deps.server = slot => slot.server_expectation === 'consent_denied'
+        ? { issue: null, remaining_jobs: 0, dispatches: [] } : server(slot);
+    await collect(args, deps);
+    assert.equal(runs.length, 16);
+    const extra = await fixture();
+    await assert.rejects(collect(args, extra.deps), /during server/);
+    const missing = await fixture();
+    missing.deps.server = () => ({ issue: null, remaining_jobs: 0, dispatches: [] });
+    await assert.rejects(collect(args, missing.deps), /during server/);
+});
 
 test('resume continues a verified prefix only once, even with unsuccessful server delivery', async () => {
     const { deps, runs, manifest } = await fixture();

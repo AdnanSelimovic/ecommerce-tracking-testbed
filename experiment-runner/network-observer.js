@@ -2,9 +2,10 @@ import { classifyRequest, findKnownUuids, requestFingerprint } from './provider-
 import { createHash } from 'node:crypto';
 
 export class NetworkObserver {
-    constructor(context, knownUuids, policy = null) {
+    constructor(context, knownUuids, policy = null, extensionActive = false) {
         this.knownUuids = knownUuids;
         this.policy = policy;
+        this.extensionActive = extensionActive;
         this.requests = new Map();
         this.records = [];
         context.on('request', (request) => this.request(request));
@@ -51,6 +52,11 @@ export class NetworkObserver {
             failure_text: failureText,
             metadata: intentionallyBlocked ? { blocking_mode: 'controlled', policy_decision: 'block' } : null,
         };
+        // DNR may reject before Playwright sees a route. This error alone
+        // is evidence of client blocking, not proof of the responsible rule.
+        if (this.extensionActive && outcome === 'failed' && failureText === 'net::ERR_BLOCKED_BY_CLIENT') {
+            base.metadata = { blocking_mode: 'actual', before_route: !this.policy.routedRequests.has(request) };
+        }
         this.records.push({ base, rawUrl: request.url(), rawPostData: postData });
     }
 

@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { plan } from '../../experiment-runner/collect-comparative.js';
 import { assessBrowser, digest, protocol } from '../../experiment-runner/comparative-evidence.js';
 
-const [dir, mode, count, variant] = process.argv.slice(2);
-const batch = plan({ mode, id: 'fixture' }, {
+const [dir, mode, count, variant, experiment] = process.argv.slice(2);
+const batch = plan({ mode, id: 'fixture', experiment: experiment || undefined }, {
     git_commit: 'a'.repeat(40), git_dirty: false, node_version: process.version, playwright_version: protocol.fixed.playwright_version,
 });
 batch.configuration = 'c'.repeat(64);
@@ -29,7 +29,17 @@ for (const slot of batch.runs.slice(0, Number(count))) {
         const key = { provider, ground_truth_event_id: event.event_id, resource_kind: 'event_transport',
             provider_event_name: meta ? protocol.events[event.event_name] : event.event_name };
         obs.push({ ...key, layer: 'js_invocation', outcome: 'issued' });
-        if (blocked) {
+        if (label === 'I' && i === 0) {
+            obs.push({ provider, layer: 'network', resource_kind: 'script', outcome: 'failed',
+                failure_text: 'net::ERR_BLOCKED_BY_CLIENT', metadata: { blocking_mode: 'actual', before_route: true } });
+        } else if (label === 'I' && i === 1) {
+            obs.push({ ...key, layer: 'network', outcome: 'failed', failure_text: 'net::ERR_CONNECTION_RESET' });
+        } else if (label === 'J' && i === 0) {
+            obs.push({ ...key, layer: 'network', outcome: 'failed', failure_text: 'net::ERR_BLOCKED_BY_CLIENT',
+                metadata: { blocking_mode: 'actual', before_route: false } });
+        } else if (label === 'A' && experiment === 'e1' && i === 0) {
+            obs.push({ ...key, layer: 'network', outcome: 'failed', failure_text: 'net::ERR_BLOCKED_BY_CLIENT' });
+        } else if (blocked) {
             obs.push({ provider, layer: 'network', resource_kind: 'script', outcome: 'blocked_by_client',
                 metadata: { policy_decision: 'block' } });
         } else if (variant !== 'no_transports' && !(i === 3 && (label === 'B' || (label === 'A' && slot.round === 2)))) {
@@ -40,7 +50,8 @@ for (const slot of batch.runs.slice(0, Number(count))) {
             if (label === 'B' && i === 1) obs.push({ ...request });
             if (label === 'F' && !i) obs.push({ ...request, ground_truth_event_id: null, correlation_method: null });
         }
-        if (slot.tracking_mode === 'client_only') continue;
+        if (slot.browser_expectation && slot.browser_expectation !== 'enabled') obs.length = 0;
+        if (slot.tracking_mode === 'client_only' || slot.server_expectation === 'consent_denied') continue;
         const rejected = (label === 'B' && i === 2) || (variant === 'meta_rejected' && label === 'F' && i === 0);
         const retry = label === 'B' && i === 1;
         const pending = variant === 'pending' && position === 2 && i === 1;
@@ -62,13 +73,19 @@ for (const slot of batch.runs.slice(0, Number(count))) {
             o.finished_at = '2026-01-01T00:00:00.143Z';
             o.duration_ms = 20;
             o.request_fingerprint = digest(JSON.stringify(o));
-            if (o.outcome !== 'finished') o.failure_text = 'SENSITIVE-URL';
+            if (o.outcome !== 'finished') o.failure_text ??= 'SENSITIVE-URL';
         }
     }
     const tracker = obs.filter((o) => o.layer === 'network').length;
     const audit = { page_checks: 4, page_errors: 0, bad_config: 0, routed_documents: 4, routed_tracker: tracker,
         policy_errors: 0, traffic: { tracker, ...(label === 'F' ? { meta_sdk_diagnostic: 1 } : {}) } };
+    if (experiment === 'e1') {
+        audit.ubol_activation = slot.blocking_mode === 'actual' ? batch.fixed_conditions.ubol_runtime_sha256 : 'absent';
+        audit.profile_checks = 5;
+        audit.routed_tracker -= obs.filter(o => o.metadata?.before_route).length;
+    }
     slot.browser = assessBrowser(slot, events, obs, audit);
+    if (variant === 'drift' && label === 'I') audit.ubol_activation = 'absent';
     slot.server = { issue: null, worker_started_at: server.length ? stamp(41) : null, remaining_jobs: 0, dispatches: server };
     slot.run_id = uuid(position);
     slot.status = 'completed';

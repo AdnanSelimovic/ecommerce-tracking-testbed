@@ -35,8 +35,20 @@ final class TrackingProviders
         return self::metaPilot($run) || self::comparative($run);
     }
 
+    public static function consented(string $provider, ?string $consent): bool
+    {
+        return match ($provider) {
+            'ga4' => in_array($consent, ['full', 'partial'], true),
+            'meta' => $consent === 'full',
+            default => false,
+        };
+    }
+
     public static function allows(ExperimentRun $run, string $provider): bool
     {
+        if (! self::consented($provider, $run->consent_mode)) {
+            return false;
+        }
         if (self::comparative($run)) {
             return ($run->metadata['provider'] ?? null) === $provider
                 && ComparativeProtocol::matches($run->getAttributes(), $run->metadata);
@@ -48,7 +60,6 @@ final class TrackingProviders
 
         return $provider === 'meta'
             && ! self::ga4Validation($run)
-            && $run->consent_mode === 'full'
             && ($run->metadata['experiment_family'] ?? null) !== 'privacy_consent'
             && ! in_array($run->metadata['collection_role'] ?? null, ['final', 'final_supplementary'], true);
     }

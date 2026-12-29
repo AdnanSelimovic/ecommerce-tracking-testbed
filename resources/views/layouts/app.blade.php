@@ -7,6 +7,7 @@
     @vite(['resources/css/app.css', 'resources/js/app.js'])
 </head>
 <body>
+    <noscript><span hidden data-testid="javascript-disabled"></span></noscript>
     <header class="site">
         <div class="wrap">
             <a class="brand" href="{{ route('products.index') }}">{{ config('app.name') }}</a>

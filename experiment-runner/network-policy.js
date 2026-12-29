@@ -14,6 +14,7 @@ export class ControlledNetworkPolicy {
         }
         this.blockingMode = blockingMode;
         this.blockedRequests = new WeakSet();
+        this.routedRequests = new WeakSet();
     }
 
     async install(context) {
@@ -22,6 +23,7 @@ export class ControlledNetworkPolicy {
 
     async handle(route) {
         const request = route.request();
+        this.routedRequests.add(request);
         const classification = classifyRequest(request.url());
         if (this.blockingMode === 'controlled' && classification?.provider === this.provider) {
             this.blockedRequests.add(request);

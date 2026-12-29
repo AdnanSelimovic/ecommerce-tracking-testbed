@@ -1,0 +1,43 @@
+{
+    "e1": {
+        "browser_settings": {
+            "profile": "temporary_persistent",
+            "ubol_version": "2026.1228.1533",
+            "ubol_sha256": "df2da56b58a3322df722771caad81fdf334a482f44254f9f010956d978a7daf0",
+            "ubol_tree_sha256": "9c0e81649305b2ae014773151b5976ddd8b310826f280e42e1420b6c43bdd6b9",
+            "ubol_mode": "optimal",
+            "ubol_lists": ["easylist","easyprivacy","pgl","ublock-badware","ublock-filters","urlhaus-full"],
+            "ubol_runtime_sha256": "8d98d28821108879d192882b9e48f7cdf234d5476e35e12aa978349c975339b5"
+        },
+        "first_round": [0,1,11,2,10,3,9,4,8,5,7,6],
+        "round_shifts": [0,1,2,3,4,6,7,8,9,10],
+        "conditions": {
+            "I": {"provider":"ga4", "tracking_mode":"client_only", "blocking_mode":"actual"},
+            "J": {"provider":"ga4", "tracking_mode":"server_augmented", "blocking_mode":"actual"},
+            "K": {"provider":"meta", "tracking_mode":"client_only", "blocking_mode":"actual"},
+            "L": {"provider":"meta", "tracking_mode":"server_augmented", "blocking_mode":"actual"}
+        }
+    },
+    "e2": {
+        "first_round": [0,1,15,2,14,3,13,4,12,5,11,6,10,7,9,8],
+        "round_shifts": [0,2,3,5,6,8,10,11,13,14],
+        "conditions": {
+            "P01": {"provider":"ga4", "tracking_mode":"client_only", "blocking_mode":"none", "privacy_mode":"standard", "consent_mode":"full", "javascript_enabled":true},
+            "P02": {"provider":"ga4", "tracking_mode":"client_only", "blocking_mode":"none", "privacy_mode":"javascript_disabled", "consent_mode":"full", "javascript_enabled":false},
+            "P03": {"provider":"ga4", "tracking_mode":"client_only", "blocking_mode":"none", "privacy_mode":"standard", "consent_mode":"partial", "javascript_enabled":true},
+            "P04": {"provider":"ga4", "tracking_mode":"client_only", "blocking_mode":"none", "privacy_mode":"standard", "consent_mode":"none", "javascript_enabled":true},
+            "P05": {"provider":"ga4", "tracking_mode":"server_augmented", "blocking_mode":"none", "privacy_mode":"standard", "consent_mode":"full", "javascript_enabled":true},
+            "P06": {"provider":"ga4", "tracking_mode":"server_augmented", "blocking_mode":"none", "privacy_mode":"javascript_disabled", "consent_mode":"full", "javascript_enabled":false},
+            "P07": {"provider":"ga4", "tracking_mode":"server_augmented", "blocking_mode":"none", "privacy_mode":"standard", "consent_mode":"partial", "javascript_enabled":true},
+            "P08": {"provider":"ga4", "tracking_mode":"server_augmented", "blocking_mode":"none", "privacy_mode":"standard", "consent_mode":"none", "javascript_enabled":true},
+            "P09": {"provider":"meta", "tracking_mode":"client_only", "blocking_mode":"none", "privacy_mode":"standard", "consent_mode":"full", "javascript_enabled":true},
+            "P10": {"provider":"meta", "tracking_mode":"client_only", "blocking_mode":"none", "privacy_mode":"javascript_disabled", "consent_mode":"full", "javascript_enabled":false},
+            "P11": {"provider":"meta", "tracking_mode":"client_only", "blocking_mode":"none", "privacy_mode":"standard", "consent_mode":"partial", "javascript_enabled":true},
+            "P12": {"provider":"meta", "tracking_mode":"client_only", "blocking_mode":"none", "privacy_mode":"standard", "consent_mode":"none", "javascript_enabled":true},
+            "P13": {"provider":"meta", "tracking_mode":"server_augmented", "blocking_mode":"none", "privacy_mode":"standard", "consent_mode":"full", "javascript_enabled":true},
+            "P14": {"provider":"meta", "tracking_mode":"server_augmented", "blocking_mode":"none", "privacy_mode":"javascript_disabled", "consent_mode":"full", "javascript_enabled":false},
+            "P15": {"provider":"meta", "tracking_mode":"server_augmented", "blocking_mode":"none", "privacy_mode":"standard", "consent_mode":"partial", "javascript_enabled":true},
+            "P16": {"provider":"meta", "tracking_mode":"server_augmented", "blocking_mode":"none", "privacy_mode":"standard", "consent_mode":"none", "javascript_enabled":true}
+        }
+    }
+}

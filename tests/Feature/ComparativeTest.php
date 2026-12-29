@@ -8,6 +8,7 @@ use App\Models\Product;
 use App\Models\ServerTrackingDispatch;
 use App\Research\ComparativeProtocol;
 use App\Research\ComparativeWorker;
+use App\Tracking\Ga4ServerPayloadFactory;
 use App\Tracking\TrackingProviders;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -38,17 +39,20 @@ class ComparativeTest extends TestCase
 
     private function attributes(string $label): array
     {
-        $spec = ComparativeProtocol::spec();
+        $experiment = str_starts_with($label, 'P') ? 'e2' : null;
+        $spec = ComparativeProtocol::spec($experiment);
         $condition = $spec['conditions'][$label];
+        $settings = $spec['fixed'] + array_intersect_key($condition, array_flip(['privacy_mode', 'consent_mode', 'javascript_enabled']));
+        $position = array_search(array_search($label, array_keys($spec['conditions'])), $spec['first_round']) + 1;
         return [
             'browser' => 'chromium', 'browser_version' => $spec['fixed']['chromium_version'],
             'tracking_mode' => $condition['tracking_mode'], 'blocking_mode' => $condition['blocking_mode'],
-            'privacy_mode' => 'standard', 'consent_mode' => 'full',
-            'metadata' => $spec['fixed'] + [
+            'privacy_mode' => $settings['privacy_mode'], 'consent_mode' => $settings['consent_mode'],
+            'metadata' => $settings + [
                 'experiment_family' => 'comparative', 'collection_role' => 'comparative_pilot',
-                'collection_batch_id' => 'fixture', 'schedule_position' => strpos('ABHCGDFE', $label) + 1,
+                'collection_batch_id' => 'fixture', 'schedule_position' => $position,
                 'provider' => $condition['provider'], 'condition_label' => $label, 'replication_index' => 1,
-                'configuration' => ComparativeProtocol::configuration()['fingerprint'],
+                'configuration' => ComparativeProtocol::configuration($experiment)['fingerprint'],
                 'git_commit' => str_repeat('a', 40), 'git_dirty' => true,
             ],
         ];
@@ -118,6 +122,101 @@ class ComparativeTest extends TestCase
     private function collect(ExperimentRun $run): array
     {
         return app(ComparativeWorker::class)->collect($run, 'fixture', $run->metadata['schedule_position']);
+    }
+
+    public function test_actual_blocking_requires_pinned_e1_settings_and_activation(): void
+    {
+        $spec = ComparativeProtocol::spec('e1');
+        $attributes = $this->attributes('A');
+        $attributes['blocking_mode'] = 'actual';
+        $create = route('research.automation.runs.create');
+        $this->postJson($create, $attributes)->assertUnprocessable();
+        $attributes['metadata'] = $spec['fixed'] + array_replace($attributes['metadata'], [
+            'schedule_position' => array_search(8, $spec['first_round']) + 1, 'condition_label' => 'I',
+            'configuration' => ComparativeProtocol::configuration('e1')['fingerprint'],
+            'ubol_activation' => $spec['fixed']['ubol_runtime_sha256'],
+        ]);
+        foreach (['ubol_activation' => 'absent', 'ubol_mode' => 'basic', 'ubol_lists' => [],
+            'ubol_sha256' => 'altered', 'profile' => 'shared'] as $key => $value) {
+            $bad = $attributes;
+            $bad['metadata'][$key] = $value;
+            $this->postJson($create, $bad)->assertUnprocessable();
+        }
+        $this->postJson($create, $attributes)->assertCreated();
+    }
+
+    public function test_e2_server_rendered_funnels_respect_consent_and_keep_all_ground_truth(): void
+    {
+        Http::fake(['*google-analytics.com*' => Http::response('', 204),
+            '*graph.facebook.com*' => Http::response(['events_received' => 1])]);
+        foreach (ComparativeProtocol::spec('e2')['conditions'] as $label => $cell) {
+            $run = $this->start($label);
+            $meta = $cell['provider'] === 'meta';
+            $allowed = $cell['consent_mode'] === 'full' || (! $meta && $cell['consent_mode'] === 'partial');
+            $server = $allowed && $cell['tracking_mode'] === 'server_augmented';
+            $base = 'http://ecommerce-tracking.test';
+            $pages = [
+                $this->get($base.'/products/'.$this->product->slug),
+                $this->followingRedirects()->post($base.'/cart', ['product_id' => $this->product->id, 'quantity' => 1]),
+                $this->get($base.'/checkout'),
+                $this->followingRedirects()->post($base.'/checkout'),
+            ];
+            foreach ($pages as $page) {
+                $page->assertOk()->assertSee('data-testid="javascript-disabled"', false);
+                if ($allowed) {
+                    // The JS-off treatment changes the browser, not the rendered consent.
+                    $page->assertSee($meta ? '"pixel_id":"12345"' : 'G-BROWSER', false)
+                        ->assertDontSee($meta ? 'G-BROWSER' : '"pixel_id":"12345"', false);
+                    if ($cell['consent_mode'] === 'partial') {
+                        $page->assertSee('"analytics_storage":"granted","ad_storage":"denied","ad_user_data":"denied","ad_personalization":"denied"', false);
+                    }
+                } else {
+                    $page->assertDontSee('testbedClientTracking')->assertDontSee('G-BROWSER')->assertDontSee('"pixel_id":"12345"', false);
+                }
+            }
+            $this->assertSame(['view_item','add_to_cart','begin_checkout','purchase'],
+                $run->groundTruthEvents()->orderBy('id')->get()->map(fn ($e) => $e->event_name->value)->all());
+            $this->postJson(route('research.automation.runs.complete', $run))->assertOk();
+            $this->assertDatabaseCount('jobs', $server ? 4 : 0);
+            $report = $this->collect($run->refresh());
+            $this->assertNull($report['issue'], $label);
+            $this->assertSame($server, $report['worker_started_at'] !== null);
+            $this->assertCount($server ? 4 : 0, $report['dispatches']);
+            $this->assertSame(0, $report['remaining_jobs']);
+            foreach ($report['dispatches'] as $dispatch) {
+                $this->assertSame($cell['provider'], $dispatch['provider']);
+                $this->assertTrue($dispatch['acknowledged']);
+            }
+        }
+        Http::assertSentCount(20);
+        $partial = Http::recorded(fn ($request) => isset($request->data()['consent']));
+        $this->assertCount(4, $partial);
+        foreach ($partial as [$request]) {
+            $this->assertSame(['ad_user_data' => 'DENIED', 'ad_personalization' => 'DENIED'], $request['consent']);
+            $this->assertTrue(Ga4ServerPayloadFactory::analyticsOnly($request->data()));
+            $this->assertFalse(Ga4ServerPayloadFactory::analyticsOnly($request->data() + ['user_data' => []]));
+        }
+    }
+
+    public function test_e2_rejects_mislabeled_settings_and_detects_unexpected_dispatches(): void
+    {
+        Http::fake();
+        $attributes = $this->attributes('P15');
+        foreach (['protocol_version' => 1, 'experiment' => 'bad', 'javascript_enabled' => false,
+            'consent_mode' => 'full', 'provider' => 'ga4', 'schedule_position' => 17] as $key => $value) {
+            $bad = $attributes;
+            $bad['metadata'][$key] = $value;
+            $this->postJson(route('research.automation.runs.create'), $bad)->assertUnprocessable();
+        }
+        $run = $this->funnel('P15');
+        $dispatch = ServerTrackingDispatch::create([
+            'experiment_run_id' => $run->id, 'ground_truth_event_id' => $run->groundTruthEvents()->first()->id,
+            'provider' => 'meta', 'status' => 'pending', 'target_id' => '12345', 'queued_at' => now(),
+        ]);
+        $this->assertSame('unexpected_dispatch', $this->collect($run)['issue']);
+        app()->call([new DispatchServerTracking($dispatch->id), 'handle']);
+        $this->assertSame('invalid_payload', $dispatch->attempts()->sole()->outcome);
+        Http::assertNothingSent();
     }
 
     public function test_bounded_worker_keeps_rejections_and_advisories_without_raw_text(): void

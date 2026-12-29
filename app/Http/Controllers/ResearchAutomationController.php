@@ -39,7 +39,7 @@ class ResearchAutomationController extends Controller
     {
         $attributes = Validator::make($request->all(), [
             'tracking_mode' => ['required', Rule::in(['client_only', 'server_augmented'])],
-            'blocking_mode' => ['required', Rule::in(['none', 'controlled'])],
+            'blocking_mode' => ['required', Rule::in(['none', 'controlled', 'actual'])],
             'privacy_mode' => ['required', Rule::in(['standard', 'javascript_disabled'])],
             'consent_mode' => ['required', Rule::in(['full', 'partial', 'none'])],
             'browser' => ['required', 'string', 'max:255'],
@@ -49,7 +49,8 @@ class ResearchAutomationController extends Controller
         $this->ensureMetadataIsBounded($attributes['metadata'] ?? null);
 
         $metadata = $attributes['metadata'] ?? [];
-        if (($metadata['experiment_family'] ?? null) === 'comparative'
+        if ($attributes['blocking_mode'] === 'actual'
+            || ($metadata['experiment_family'] ?? null) === 'comparative'
             || in_array($metadata['collection_role'] ?? null, ['comparative_pilot', 'comparative_final'], true)) {
             abort_unless(ComparativeProtocol::admissible($attributes, $metadata), 422, 'Invalid comparative run or duplicate position.');
         }

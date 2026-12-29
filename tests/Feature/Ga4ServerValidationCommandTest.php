@@ -43,7 +43,7 @@ class Ga4ServerValidationCommandTest extends TestCase
         config()->set('tracking.ga4.server_enabled', true);
         config()->set('tracking.ga4.server_measurement_id', 'G-SERVER');
         config()->set('tracking.ga4.server_api_secret', 'secret');
-        $run = ExperimentRun::create(['status' => ExperimentRunStatus::Running, 'started_at' => now()]);
+        $run = ExperimentRun::create(['consent_mode' => 'full', 'status' => ExperimentRunStatus::Running, 'started_at' => now()]);
 
         return GroundTruthEvent::create([
             'experiment_run_id' => $run->id,

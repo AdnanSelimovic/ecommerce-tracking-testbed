@@ -22,7 +22,8 @@ final class ComparativeExporter
         // Retain the object/list distinction (including empty traffic objects) for Node's checksum.
         $object = json_decode($raw, false, flags: JSON_THROW_ON_ERROR);
         $manifest = json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
-        $spec = ComparativeProtocol::spec();
+        $experiment = $manifest['fixed_conditions']['experiment'] ?? null;
+        $spec = ComparativeProtocol::spec($experiment);
         $role = $manifest['collection_role'] ?? null;
         if (($manifest['batch_id'] ?? null) !== $batch || ($manifest['experiment_family'] ?? null) !== $spec['family']
             || ! in_array($role, ['comparative_pilot', 'comparative_final'], true)
@@ -52,6 +53,7 @@ final class ComparativeExporter
         }
         if (count($manifest['runs']) !== $expected) $errors[] = 'schedule_length';
         $base = ['batch_id' => $batch, 'mode' => $mode, 'experiment_family' => $spec['family'], 'collection_role' => $role];
+        if ($experiment !== null) $base['experiment'] = $experiment;
         $all = ExperimentRun::where('metadata->collection_batch_id', $batch)->orderBy('id')->get();
         $selected = $all->filter(fn ($r) => ($r->metadata['experiment_family'] ?? null) === $spec['family']
             && ($r->metadata['collection_role'] ?? null) === $role);
@@ -104,7 +106,7 @@ final class ComparativeExporter
             if ($run) {
                 $seen[$id] = true;
                 $m = $run->metadata;
-                if (! ComparativeProtocol::matches($run->getAttributes(), $m)
+                if (($m['experiment'] ?? null) !== $experiment || ! ComparativeProtocol::matches($run->getAttributes(), $m)
                     || $m['schedule_position'] !== $i + 1 || $m['condition_label'] !== $label
                     || $m['provider'] !== $design['provider']) $problems[] = 'run_mapping';
                 foreach (['git_commit', 'git_dirty', 'node_version', 'configuration'] as $key) {
@@ -160,7 +162,7 @@ final class ComparativeExporter
             'expected_sessions' => $expected, 'attempted_sessions' => count($runs), 'included_sessions' => $included,
             'expected_events' => $expected * count($spec['events']), 'event_count' => count($events),
             'expected_dispatches' => $rounds * count($spec['events']) * count(array_filter($spec['conditions'],
-                fn ($c) => $c['tracking_mode'] === 'server_augmented')),
+                ComparativeProtocol::expectsServer(...))),
             'dispatch_count' => array_sum(array_column($runs, 'server_dispatch_count')), 'attempt_count' => count($attempts),
             'integrity_errors' => $errors, 'incomplete_reasons' => $incomplete, 'diagnostic_warnings' => $warnings,
             'delivery_outcomes' => [

@@ -13,12 +13,12 @@ final class ComparativeFiles
     {
         $files = [
             'dataset.json' => json_encode($data, self::JSON | JSON_PRETTY_PRINT)."\n",
-            'validation-report.json' => json_encode(array_intersect_key($data, array_flip(['batch_id', 'mode', 'git_commit']))
+            'validation-report.json' => json_encode(array_intersect_key($data, array_flip(['batch_id', 'mode', 'git_commit', 'experiment']))
                 + $data['validation'], self::JSON | JSON_PRETTY_PRINT)."\n",
             'summary.md' => self::summary($data),
         ];
         foreach (['runs', 'events', 'attempts', 'conditions'] as $table) {
-            $files[$table.'.csv'] = self::csv($table, $data[$table], $data['validation']);
+            $files[$table.'.csv'] = self::csv($table, $data[$table], $data['validation'], $data['experiment'] ?? null);
         }
 
         // Publish a whole directory. An identical repeat is a no-op. Preserve other exports.
@@ -42,10 +42,10 @@ final class ComparativeFiles
         if (! rename($stage, $target)) throw new RuntimeException('Cannot publish export.');
     }
 
-    private static function csv(string $table, array $rows, array $validation): string
+    private static function csv(string $table, array $rows, array $validation, ?string $experiment): string
     {
         $file = fopen('php://temp', 'w+b');
-        $header = $rows ? array_keys($rows[0]) : self::emptyHeader($table);
+        $header = $rows ? array_keys($rows[0]) : self::emptyHeader($table, $experiment);
         fputcsv($file, [...$header, 'dataset_status', 'final_research_evidence'], ',', '"', '', "\n");
         foreach ($rows as $row) {
             $values = [];
@@ -66,13 +66,20 @@ final class ComparativeFiles
         return $csv;
     }
 
-    private static function emptyHeader(string $table): array
+    private static function emptyHeader(string $table, ?string $experiment): array
     {
+        $spec = ComparativeProtocol::spec($experiment);
+        $id = self::ID;
+        if ($experiment) {
+            $id = 'batch_id mode experiment_family collection_role experiment schedule_position round replication_index condition_label '
+                .implode(' ', array_keys(reset($spec['conditions']))).' run_id';
+        }
         if ($table === 'runs') {
-            $fixed = array_diff_key(ComparativeProtocol::spec()['fixed'], array_flip(['base_url', 'chromium_version']));
+            $fixed = array_diff_key($spec['fixed'], array_flip(['base_url', 'chromium_version', 'experiment']));
             return [
-                ...explode(' ', self::ID.' slot_status integrity errors incomplete review git_commit git_dirty browser_version'),
+                ...explode(' ', $id.' slot_status integrity errors incomplete review git_commit git_dirty browser_version'),
                 ...array_keys($fixed + ComparativeMetrics::coverage([]) + ComparativeMetrics::timing([])),
+                ...($experiment === 'e1' ? ['client_block_error_count', 'extension_suspected_count', 'network_failure_count', 'no_correlated_transport_count'] : []),
                 ...explode(' ', 'run_status started_at finished_at invocation_count controlled_block_count loader_block_count unmatched_count unmatched_transports duplicate_count server_dispatch_count attempt_count retry_count failed_attempt_count failed_dispatch_count message_count_observations provider_message_count sdk_diagnostic_count unexpected_request_count'),
             ];
         }
@@ -80,7 +87,7 @@ final class ComparativeFiles
             ? 'occurred_at invocation_count transport_count duplicate_count exact_uuid_count verified_destination_count qualifying_count browser_transports browser_http_status browser_outcome destination_matches browser_response strict_completion controlled_block_count server_expected combined server_only overlap server_status server_http_status server_acknowledged attempt_count retry_count queue_wait_seconds last_attempt_ms total_attempt_ms provider_message_count'
             : 'attempt_number attempt_outcome started_at finished_at http_status latency_ms queue_wait_seconds acknowledged message_count events_received failure_category';
 
-        return explode(' ', self::ID.' event_id event_name provider_event_name '.$fields.' integrity');
+        return explode(' ', $id.' event_id event_name provider_event_name '.$fields.' integrity');
     }
 
     private static function summary(array $data): string
@@ -91,13 +98,15 @@ final class ComparativeFiles
             : ($data['mode'] === 'pilot' ? 'VALID PILOT · engineering evidence only' : 'VALID FINAL COLLECTION');
         $fmt = fn ($x) => $x === null ? '—' : number_format($x, 2, '.', '');
         $pct = fn ($x) => $x === null ? '—' : $fmt(100 * $x).'%';
+        $settings = ($data['experiment'] ?? null) === 'e2'
+            ? 'consent and JavaScript per condition' : 'full synthetic consent, standard privacy, JavaScript enabled';
         $lines = [
             '# Comparative tracking · '.$data['batch_id'], '', '**'.$status.'**', '',
             'Mode '.$data['mode'].' · Git '.($data['git_commit'] ?? 'unverified').' · Protocol '.$data['protocol_version'],
             '',
             "Sessions attempted {$v['attempted_sessions']}/{$v['expected_sessions']}, included {$v['included_sessions']}. Ground truth {$v['event_count']}/{$v['expected_events']}. Dispatches {$v['dispatch_count']}/{$v['expected_dispatches']}, attempts {$v['attempt_count']}.",
             '',
-            "Protocol settings include headed Chromium {$fixed['chromium_version']}, Playwright {$fixed['playwright_version']}, full synthetic consent, standard privacy, JavaScript enabled, routing enabled, service workers blocked and {$fixed['observation_window_ms']} ms per action. One {$fixed['product_slug']} at EUR ".$fmt($fixed['value_minor'] / 100).'.',
+            "Protocol settings include headed Chromium {$fixed['chromium_version']}, Playwright {$fixed['playwright_version']}, {$settings}, routing enabled, service workers blocked and {$fixed['observation_window_ms']} ms per action. One {$fixed['product_slug']} at EUR ".$fmt($fixed['value_minor'] / 100).'.',
             '',
             '## Event coverage', '',
             'Only locally valid sessions enter these descriptive totals. A dash indicates an unavailable or inapplicable value. Recovery and overlap count distinct events.',
@@ -106,10 +115,21 @@ final class ComparativeFiles
             '|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|',
         ];
         foreach ($data['conditions'] as $r) {
-            $lines[] = '| '.implode(' | ', [$r['condition_label'], $r['provider'], $r['tracking_mode'], $r['blocking_mode'],
+            $label = $r['condition_label'];
+            if (isset($r['consent_mode'])) {
+                $label .= ' ('.$r['consent_mode'].', JS '.($r['javascript_enabled'] ? 'on' : 'off').')';
+            }
+            $lines[] = '| '.implode(' | ', [$label, $r['provider'], $r['tracking_mode'], $r['blocking_mode'],
                 $r['included_sessions'].' / '.$r['expected_sessions'], $r['ground_truth_count'], $pct($r['browser_coverage']),
                 $pct($r['strict_coverage']), $pct($r['server_acceptance']), $pct($r['combined_coverage']),
                 $r['server_only_count'], $r['overlap_count']]).' |';
+        }
+        if (($data['experiment'] ?? null) === 'e1') {
+            $lines[] = "\nFresh temporary persistent profiles for all sessions. Actual blocking uses uBlock Origin Lite {$fixed['ubol_version']} in Optimal mode with the pinned default lists. Archive SHA-256 {$fixed['ubol_sha256']}.";
+            $lines[] = 'Suspected extension blocks count observed client-block errors in extension sessions, including loaders. They do not establish rule attribution. Events without a correlated transport are counted separately and may overlap these observations.';
+        }
+        if (($data['experiment'] ?? null) === 'e2') {
+            $lines[] = "\nBrowser losses exclude consent suppression and disabled JavaScript. Combined coverage uses consented ground truth including JavaScript-disabled sessions. Server-only counts include those sessions.";
         }
         $lines[] = "\n## Server timing and session consistency\n";
         $lines[] = 'HTTP durations include timed initial and retry attempts, including failures. Queue wait is measured once per dispatch. Session variation uses the sample standard deviation in percentage points.';

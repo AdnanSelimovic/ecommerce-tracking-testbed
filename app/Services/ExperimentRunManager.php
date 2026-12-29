@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Enums\ExperimentRunStatus;
 use App\Models\ExperimentRun;
+use App\Research\ComparativeProtocol;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Validator;
 
@@ -21,7 +22,11 @@ class ExperimentRunManager
     {
         $validated = Validator::make($attributes, [
             'tracking_mode' => ['nullable', 'in:client_only,server_augmented'],
-            'blocking_mode' => ['nullable', 'in:none,controlled'],
+            'blocking_mode' => ['nullable', 'in:none,controlled,actual', function ($key, $mode, $fail) use ($attributes) {
+                if ($mode === 'actual' && ! ComparativeProtocol::matches($attributes, (array) ($attributes['metadata'] ?? []))) {
+                    $fail('Actual blocking requires a verified comparative extension profile.');
+                }
+            }],
             'privacy_mode' => ['nullable', 'in:standard,javascript_disabled'],
             'consent_mode' => ['nullable', 'in:full,partial,none'],
             'browser' => ['nullable', 'string', 'max:255'],

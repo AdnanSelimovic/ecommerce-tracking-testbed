@@ -5,21 +5,22 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { digest, isUuid, protocol } from './comparative-evidence.js';
+import { digest, isUuid, protocol, protocolFor } from './comparative-evidence.js';
 
-const labels = Object.keys(protocol.conditions);
 const require = createRequire(import.meta.url);
 const root = join('storage', 'app', 'research', 'collections');
 const browserFiles = ['browser-summary.json', 'browser-observations.json'];
 
-export function schedule(mode) {
+export function schedule(mode, experiment) {
+    const spec = protocolFor(experiment);
+    const labels = Object.keys(spec.conditions);
     if (!['pilot', 'final'].includes(mode)) throw new Error('Choose --mode=pilot or --mode=final');
-    return protocol.round_shifts.slice(0, mode === 'pilot' ? 1 : 10).flatMap((shift, i) =>
-        protocol.first_round.map((offset, j) => {
+    return spec.round_shifts.slice(0, mode === 'pilot' ? 1 : spec.round_shifts.length).flatMap((shift, i) =>
+        spec.first_round.map((offset, j) => {
             const label = labels[(offset + shift) % labels.length];
             return {
-                schedule_position: 8 * i + j + 1, round: i + 1, replication_index: i + 1,
-                condition_label: label, ...protocol.conditions[label],
+                schedule_position: labels.length * i + j + 1, round: i + 1, replication_index: i + 1,
+                condition_label: label, ...spec.conditions[label],
             };
         }));
 }
@@ -27,7 +28,7 @@ export function schedule(mode) {
 export function parseArgs(args) {
     const flags = new Map();
     for (const arg of args) {
-        const match = /^--(?:(mode|batch-id|resume)=([a-zA-Z0-9][a-zA-Z0-9_-]{0,79})|(dry-run|execute))$/.exec(arg);
+        const match = /^--(?:(mode|batch-id|resume|experiment)=([a-zA-Z0-9][a-zA-Z0-9_-]{0,79})|(dry-run|execute))$/.exec(arg);
         const key = match?.[1] ?? match?.[3];
         if (!key || flags.has(key)) throw new Error('Invalid or repeated comparative option');
         flags.set(key, match[2] ?? true);
@@ -37,7 +38,7 @@ export function parseArgs(args) {
         throw new Error('Specify --batch-id with --dry-run or --execute. Use --resume only with --execute.');
     }
     return { id: flags.get('batch-id') ?? flags.get('resume'), mode: flags.get('mode'),
-        dry: flags.has('dry-run'), resume: flags.has('resume') };
+        experiment: flags.get('experiment'), dry: flags.has('dry-run'), resume: flags.has('resume') };
 }
 
 function revision() {
@@ -47,10 +48,11 @@ function revision() {
 }
 
 export function plan(options, build) {
+    const spec = protocolFor(options.experiment);
     return {
         experiment_family: protocol.family, collection_role: 'comparative_' + options.mode,
-        batch_id: options.id, ...build, protocol_version: protocol.version, fixed_conditions: protocol.fixed,
-        runs: schedule(options.mode).map((slot) => ({ ...slot, status: 'planned' })),
+        batch_id: options.id, ...build, protocol_version: spec.version, fixed_conditions: spec.fixed,
+        runs: schedule(options.mode, options.experiment).map((slot) => ({ ...slot, status: 'planned' })),
     };
 }
 
@@ -70,7 +72,8 @@ function artisan(args, timeout = 30000) {
 
 const live = {
     revision, root,
-    check: (id) => artisan(['research:comparative-check', id]),
+    verifyExtension: async () => (await import('./ubol.js')).verifyPackage(),
+    check: (id, experiment) => artisan(['research:comparative-check', id, ...(experiment ? ['--experiment=' + experiment] : [])]),
     browser: async (...args) => (await import('./comparative-browser.js')).runBrowser(...args),
     server: (slot, id, inspectOnly) => artisan(['research:comparative-process', slot.run_id, id,
         String(slot.schedule_position), ...(inspectOnly ? ['--inspect-only'] : [])],
@@ -131,6 +134,7 @@ export async function collect(args, deps = live) {
     const expected = plan(options, build);
     if (options.dry) return expected; // No directories, Laravel, browser imports, queues or network.
     assertBuild(options, build);
+    if (options.experiment === 'e1') await deps.verifyExtension();
     const directory = join(deps.root, options.id);
     const path = join(directory, 'manifest.json');
     const lock = join(directory, '.collecting');
@@ -140,7 +144,7 @@ export async function collect(args, deps = live) {
     }
     await writeFile(lock, String(process.pid), { flag: 'wx' });
     try {
-        let config = deps.check(options.id);
+        let config = deps.check(options.id, options.experiment);
         expected.configuration = config.fingerprint;
         const batch = options.resume ? await resumeBatch(path, expected)
             : { ...expected, created_at: new Date().toISOString() };
@@ -156,10 +160,13 @@ export async function collect(args, deps = live) {
             let stage = 'browser';
             try {
                 const metadata = {
-                    ...protocol.fixed, ...build, experiment_family: protocol.family, collection_role: batch.collection_role,
+                    ...batch.fixed_conditions, ...build, experiment_family: protocol.family, collection_role: batch.collection_role,
                     collection_batch_id: options.id, configuration: batch.configuration, provider: slot.provider,
                     condition_label: slot.condition_label, replication_index: slot.round, schedule_position: slot.schedule_position,
                 };
+                if (options.experiment === 'e2') {
+                    for (const key of ['privacy_mode', 'consent_mode', 'javascript_enabled']) metadata[key] = slot[key];
+                }
                 slot.browser = await deps.browser(slot, metadata, config.destinations[slot.provider], async (id) => {
                     if (!isUuid(id) || batch.runs.some((s) => s.run_id === id)) throw new Error('Invalid run ID');
                     slot.run_id = id;
@@ -178,7 +185,7 @@ export async function collect(args, deps = live) {
                     throw new Error('Browser integrity');
                 }
                 if (slot.server.issue !== null || slot.server.remaining_jobs !== 0
-                    || slot.server.dispatches.length !== (slot.tracking_mode === 'server_augmented' ? 4 : 0)
+                    || slot.server.dispatches.length !== (slot.tracking_mode === 'server_augmented' && slot.server_expectation !== 'consent_denied' ? 4 : 0)
                     || slot.server.dispatches.some((d, i) => d.event_id !== slot.browser.events[i].event_id
                         || d.provider !== slot.provider || !['failed', 'endpoint_accepted'].includes(d.status))) {
                     throw new Error('Server integrity');
@@ -187,7 +194,7 @@ export async function collect(args, deps = live) {
                 slot.artifact_hashes = await hashes(join(directory, slot.run_id));
                 stage = 'configuration';
                 slot.status = 'completed';
-                config = deps.check(options.id);
+                config = deps.check(options.id, options.experiment);
                 checkPrefix(batch, config);
                 if (!isDeepStrictEqual(build, deps.revision())) throw new Error('Build changed');
             } catch {

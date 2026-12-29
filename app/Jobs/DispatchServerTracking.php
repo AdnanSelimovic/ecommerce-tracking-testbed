@@ -38,10 +38,10 @@ class DispatchServerTracking implements ShouldQueue
         $comparative = TrackingProviders::comparative($run);
         $ga4Validation = $dispatch->provider === 'ga4' && (TrackingProviders::ga4Validation($run) || $comparative);
         try {
-            if ($comparative && (! TrackingProviders::allows($run, $dispatch->provider)
-                || $run->tracking_mode !== 'server_augmented' || $run->status->value !== 'completed'
-                || $dispatch->experiment_run_id !== $run->id)) {
-                throw new InvalidArgumentException('Invalid comparative dispatch.');
+            if (! TrackingProviders::allows($run, $dispatch->provider)
+                || $run->tracking_mode !== 'server_augmented' || $dispatch->experiment_run_id !== $run->id
+                || ($comparative ? $run->status->value !== 'completed' : $run->consent_mode !== 'full')) {
+                throw new InvalidArgumentException('Invalid tracking dispatch.');
             }
             if ($dispatch->provider === 'ga4') {
                 if ($ga4Validation && (! config('tracking.ga4.server_enabled') || $dispatch->target_id !== config('tracking.ga4.server_measurement_id'))) {

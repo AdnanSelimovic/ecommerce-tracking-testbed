@@ -42,10 +42,10 @@ class ComparativeExporterTest extends TestCase
         }
     }
 
-    private function fixture(string $mode = 'pilot', int $positions = 8, string $variant = 'default'): void
+    private function fixture(string $mode = 'pilot', int $positions = 8, string $variant = 'default', string $experiment = ''): void
     {
         (new Process(['node', base_path('tests/Fixtures/comparative.mjs'), $this->dir,
-            $mode, (string) $positions, $variant]))->mustRun();
+            $mode, (string) $positions, $variant, $experiment]))->mustRun();
         $m = json_decode(file_get_contents($this->dir.'/manifest.json'), true);
         $fixed = $m['fixed_conditions'];
         $product = Product::factory()->create(['slug' => $fixed['product_slug'], 'price_minor' => 12900]);
@@ -55,8 +55,10 @@ class ComparativeExporterTest extends TestCase
                 'started_at' => '2026-01-01 00:00:00', 'finished_at' => '2026-01-01 00:00:40',
                 'browser' => 'chromium', 'browser_version' => $fixed['chromium_version'],
                 'tracking_mode' => $slot['tracking_mode'], 'blocking_mode' => $slot['blocking_mode'],
-                'privacy_mode' => 'standard', 'consent_mode' => 'full',
-                'metadata' => $fixed + Arr::only($m, ['git_commit','git_dirty','configuration','node_version','collection_role','experiment_family'])
+                'privacy_mode' => $slot['privacy_mode'] ?? 'standard', 'consent_mode' => $slot['consent_mode'] ?? 'full',
+                'metadata' => $fixed + ($experiment === 'e1' ? ['ubol_activation' => $slot['blocking_mode'] === 'actual'
+                        ? $fixed['ubol_runtime_sha256'] : 'absent'] : []) + Arr::only($slot, ['privacy_mode', 'consent_mode', 'javascript_enabled'])
+                    + Arr::only($m, ['git_commit','git_dirty','configuration','node_version','collection_role','experiment_family'])
                     + Arr::only($slot, ['condition_label','replication_index','schedule_position','provider'])
                     + ['collection_batch_id' => 'fixture', 'private' => 'SENSITIVE-METADATA'],
             ]);
@@ -78,6 +80,13 @@ class ComparativeExporterTest extends TestCase
                     'queued_at' => $d['queued_at'], 'first_attempted_at' => $d['attempts'][0]['started_at'] ?? null,
                     'attempt_count' => count($d['attempts']), 'last_http_status' => $last['http_status'] ?? null,
                     'response_payload' => $last ? Arr::only($last, ['events_received','message_count']) : null,
+                    'request_payload' => $run->consent_mode === 'partial' ? [
+                        'consent' => ['ad_user_data' => 'DENIED', 'ad_personalization' => 'DENIED'],
+                        'client_id' => 'test', 'timestamp_micros' => 1,
+                        'events' => [['name' => $run->groundTruthEvents()->findOrFail($ids[$d['event_id']])->event_name->value,
+                            'params' => ['testbed_event_id' => $d['event_id'], 'testbed_run_id' => $run->run_id,
+                                'tracking_channel' => 'server']]],
+                    ] : null,
                     'request_context' => ['client_user_agent' => 'SENSITIVE-UA', 'client_ip_address' => '::1'],
                     'last_error_message' => 'SENSITIVE-ERROR',
                 ]);
@@ -96,6 +105,86 @@ class ComparativeExporterTest extends TestCase
         $exit = Artisan::call('research:export-comparative', ['batch' => 'fixture']);
         $this->assertSame($expected, $exit, Artisan::output());
         return json_decode(file_get_contents($this->dir.'/export/dataset.json'), true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    public function test_expanded_consent_export_separates_ineligible_from_failed_tracking(): void
+    {
+        $this->fixture('pilot', 16, experiment: 'e2');
+        $data = $this->export();
+        $this->assertSame(64, $data['validation']['event_count']);
+        $this->assertSame(20, $data['validation']['expected_dispatches']);
+        $this->assertSame(20, $data['validation']['dispatch_count']);
+        $this->assertSame(0, $data['validation']['delivery_outcomes']['browser_without_response']);
+        $this->assertSame(['provider_advisory', 'provider_advisory'],
+            array_map(fn ($warning) => explode(':', $warning)[1], $data['validation']['diagnostic_warnings']));
+        $rows = array_column($data['conditions'], null, 'condition_label');
+        $this->assertSame('P05', $rows['P07']['privacy_condition_reference']);
+        $this->assertSame('P03', $rows['P07']['tracking_mode_reference']);
+        $this->assertSame('P15', $rows['P07']['provider_reference']);
+        $this->assertSame(4, $rows['P07']['server_ack_count']);
+        $this->assertSame(4, $rows['P14']['server_only_count']);
+        $this->assertNull($rows['P14']['browser_loss']);
+        $this->assertEquals(1, $rows['P14']['combined_coverage']);
+        $this->assertEquals(0, $rows['P10']['combined_coverage']);
+        foreach (['P04','P08','P11','P12','P15','P16'] as $label) {
+            $this->assertSame(4, $rows[$label]['ground_truth_count']);
+            $this->assertNull($rows[$label]['combined_coverage']);
+            $this->assertNull($rows[$label]['server_acceptance']);
+            $this->assertSame(0, $rows[$label]['server_expected_count']);
+            $this->assertSame(0, $rows[$label]['browser_missing_count']);
+        }
+    }
+
+    public function test_consent_violations_in_persisted_evidence_invalidate_the_export(): void
+    {
+        $this->fixture('pilot', 16, experiment: 'e2');
+        $run = ExperimentRun::where('metadata->condition_label', 'P07')->sole();
+        $d = ServerTrackingDispatch::where('experiment_run_id', $run->id)->firstOrFail();
+        $payload = $d->request_payload;
+        $payload['consent']['ad_user_data'] = 'GRANTED';
+        $d->update(['request_payload' => $payload]);
+        $denied = ExperimentRun::where('metadata->condition_label', 'P15')->sole();
+        $denied->browserTrackingObservations()->create([
+            'layer' => 'js_invocation', 'resource_kind' => 'script', 'provider' => 'meta',
+            'outcome' => 'issued', 'observed_at' => now(),
+        ]);
+        $data = $this->export(1);
+        $runs = array_column($data['runs'], null, 'condition_label');
+        $this->assertContains('browser_consent_violation', $runs['P15']['errors']);
+        $this->assertContains('server_consent_payload', $runs['P07']['errors']);
+        $this->assertFalse($data['validation']['valid']);
+    }
+
+    public function test_expanded_blocking_separates_observed_client_errors_failures_and_missing_transports(): void
+    {
+        $this->fixture('pilot', 12, experiment: 'e1');
+        $data = $this->export();
+        $this->assertSame(24, $data['validation']['expected_dispatches']);
+        $rows = array_column($data['conditions'], null, 'condition_label');
+        $this->assertSame('A', $rows['I']['blocking_mode_reference']);
+        $this->assertSame('A', $rows['C']['blocking_mode_reference']);
+        $this->assertNull($rows['A']['blocking_mode_reference']);
+        $this->assertSame(12, $data['validation']['included_sessions']);
+        $this->assertSame(1, $rows['I']['extension_suspected_count']);
+        $this->assertSame(1, $rows['I']['network_failure_count']);
+        $this->assertSame(1, $rows['I']['no_correlated_transport_count']);
+        $this->assertSame(0, $rows['I']['controlled_block_count']);
+        $this->assertSame(0, $rows['C']['extension_suspected_count']);
+        $this->assertSame(4, $rows['C']['controlled_block_count']);
+        $this->assertSame(4, $rows['K']['browser_response_count']);
+        $this->assertSame(1, $rows['A']['client_block_error_count']);
+        $this->assertSame(0, $rows['A']['extension_suspected_count']);
+        $this->assertSame(1, $rows['J']['extension_suspected_count']);
+        $runs = array_column($data['runs'], null, 'condition_label');
+        $this->assertNotContains('unblocked_response_gap', $runs['I']['review']);
+    }
+
+    public function test_export_rejects_missing_activation_even_with_intact_artifacts(): void
+    {
+        $this->fixture('pilot', 12, 'drift', 'e1');
+        $data = $this->export(1);
+        $rows = array_column($data['runs'], null, 'condition_label');
+        $this->assertContains('browser_profile', $rows['I']['errors']);
     }
 
     public function test_ingested_interleaved_observations_and_reordered_duplicates_reconcile(): void

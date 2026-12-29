@@ -4,6 +4,7 @@ namespace App\Research;
 
 use App\Models\ExperimentRun;
 use App\Models\ServerTrackingDispatch;
+use App\Tracking\Ga4ServerPayloadFactory;
 use Illuminate\Support\Str;
 
 /** Reconcile one position against persisted evidence. Never export arbitrary provider text. */
@@ -38,12 +39,37 @@ final class ComparativeEvidence
         $audit = $browser['audit'] ?? [];
         $traffic = $audit['traffic'] ?? [];
         $provider = $this->identity['provider'];
-        $augmented = $this->identity['tracking_mode'] === 'server_augmented';
+        $serverExpected = ComparativeProtocol::expectsServer($this->identity);
+        $browserMode = $this->identity['browser_expectation'] ?? 'enabled';
+        $browserExpected = $browserMode === 'enabled';
         $controlled = $this->identity['blocking_mode'] === 'controlled';
         $network = $obs->where('layer', 'network');
         $transports = $network->where('resource_kind', 'event_transport');
         $unmatched = $transports->whereNull('ground_truth_event_id');
         $blocked = $network->where('outcome', 'blocked_by_client');
+        $e1 = ($this->identity['experiment'] ?? null) === 'e1';
+        $extension = $this->identity['blocking_mode'] === 'actual';
+        $clientErrors = $network->filter(fn ($o) => $o->outcome === 'failed'
+            && $o->failure_text === 'net::ERR_BLOCKED_BY_CLIENT' && $o->response_status === null)->keyBy('id');
+        $beforeRoute = 0;
+        if ($e1) {
+            $activation = $extension ? ComparativeProtocol::spec('e1')['fixed']['ubol_runtime_sha256'] : 'absent';
+            if ($completed && (($audit['profile_checks'] ?? null) !== 5
+                || ($audit['ubol_activation'] ?? null) !== $activation)) {
+                $this->errors[] = 'browser_profile';
+            }
+            foreach ($network as $o) {
+                $marked = ($o->metadata['blocking_mode'] ?? null) === 'actual';
+                if ($marked !== ($extension && $clientErrors->has($o->id))) {
+                    $this->errors[] = 'extension_evidence';
+                }
+                if (! $marked) continue;
+                if (! is_bool($o->metadata['before_route'] ?? null) || isset($o->metadata['policy_decision'])) {
+                    $this->errors[] = 'extension_evidence';
+                }
+                if (($o->metadata['before_route'] ?? null) === true) $beforeRoute++;
+            }
+        }
         $names = $ground->map(fn ($e) => $e->getRawOriginal('event_name'))->all();
         $status = $run?->getRawOriginal('status');
         if (! $completed || $status !== 'completed') {
@@ -58,10 +84,13 @@ final class ComparativeEvidence
         }
         if ($completed && (($browser['issues'] ?? null) !== [] || ($audit['page_checks'] ?? null) !== count($spec['events'])
             || ($audit['routed_documents'] ?? 0) < count($spec['events'])
-            || ($audit['routed_tracker'] ?? null) !== $network->count()
+            || ($audit['routed_tracker'] ?? null) !== $network->count() - $beforeRoute
             || ($traffic['tracker'] ?? 0) !== $network->count() || ($audit['policy_errors'] ?? -1) !== 0
             || ($audit['bad_config'] ?? -1) !== 0 || ! empty($traffic['wrong_config']))) {
             $this->errors[] = 'browser_apparatus';
+        }
+        if (! $browserExpected && ($obs->isNotEmpty() || array_filter($traffic))) {
+            $this->errors[] = $browserMode === 'consent_denied' ? 'browser_consent_violation' : 'javascript_disabled_activity';
         }
         if (! empty($traffic['foreign']) || $obs->contains(fn ($o) => $o->provider !== $provider)
             || ($provider !== 'meta' && (! empty($traffic['meta_sdk_diagnostic']) || ! empty($traffic['meta_config'])))) {
@@ -111,12 +140,16 @@ final class ComparativeEvidence
         }
 
         $byEvent = collect($dispatches)->groupBy('ground_truth_event_id');
+        if (! $serverExpected && ($dispatches || ! empty($server['dispatches']) || ! empty($server['worker_started_at']))) {
+            $this->errors[] = ($this->identity['server_expectation'] ?? '') === 'consent_denied'
+                ? 'server_consent_violation' : 'unexpected_dispatch';
+        }
         foreach ($dispatches as $d) {
-            if ($d->provider !== $provider || ! $ids->has($d->ground_truth_event_id) || ! $augmented) {
+            if ($d->provider !== $provider || ! $ids->has($d->ground_truth_event_id) || ! $serverExpected) {
                 $this->errors[] = 'dispatch_relationship';
             }
         }
-        if ($augmented && count($dispatches) !== $ground->count()) {
+        if ($serverExpected && count($dispatches) !== $ground->count()) {
             $this->incomplete[] = 'missing_dispatch';
             if ($completed) $this->errors[] = 'dispatch_count';
         }
@@ -158,7 +191,7 @@ final class ComparativeEvidence
                 'correlated' => $requests->count(), 'qualifying' => $qualified->count(), 'response' => $b, 'strict' => $strict];
             if ($completed && ($browser['events'][$i] ?? null) !== $snapshot) $this->errors[] = 'browser_snapshot';
             if ($verified->count() !== $requests->count()) $this->warnings[] = 'transport_identity';
-            if ($calls->count() !== 1) $this->warnings[] = 'invocation_count';
+            if ($browserExpected && $calls->count() !== 1) $this->warnings[] = 'invocation_count';
             if ($requests->count() > 1) $this->warnings[] = 'duplicate_transport';
 
             $group = $byEvent->get($event->id, collect());
@@ -168,6 +201,13 @@ final class ComparativeEvidence
             $s = $delivery['server_acknowledged'] === true;
             $evidence = $requests->map(fn ($o) => $this->transport($o, $mapped))->all();
             $single = count($evidence) === 1 ? $evidence[0] : null;
+            if ($e1) {
+                foreach ($evidence as $j => &$transport) {
+                    $transport['client_block_error'] = $clientErrors->has($requests[$j]->id);
+                    $transport['extension_suspected'] = $extension && $transport['client_block_error'];
+                }
+                unset($transport);
+            }
             $this->events[] = $key + [
                 'occurred_at' => $event->occurred_at?->toISOString(), 'invocation_count' => $calls->count(),
                 'transport_count' => count($evidence), 'duplicate_count' => max(0, count($evidence) - 1),
@@ -178,7 +218,7 @@ final class ComparativeEvidence
                 'destination_matches' => $single['destination_matches'] ?? null,
                 'browser_response' => $b, 'strict_completion' => $strict,
                 'controlled_block_count' => $requests->where('outcome', 'blocked_by_client')->count(),
-                'server_expected' => $augmented, 'combined' => $b || $s, 'server_only' => $s && ! $b, 'overlap' => $b && $s,
+                'server_expected' => $serverExpected, 'combined' => $b || $s, 'server_only' => $s && ! $b, 'overlap' => $b && $s,
             ] + $delivery;
         }
         if ($productIds && (count(array_unique($productIds)) !== 1 || ! $productIds[0])) $this->errors[] = 'product_identity';
@@ -186,9 +226,16 @@ final class ComparativeEvidence
         $messages = array_filter(array_column($this->attempts, 'message_count'), 'is_int');
         if (array_sum($messages)) $this->warnings[] = 'provider_advisory';
         $coverage = ComparativeMetrics::coverage($this->events);
-        if ($coverage['browser_missing_count'] && ! $controlled) $this->warnings[] = 'unblocked_response_gap';
+        if ($coverage['browser_missing_count'] && ! $controlled && ! $extension) $this->warnings[] = 'unblocked_response_gap';
 
-        return $coverage + ComparativeMetrics::timing($this->attempts) + [
+        $blocking = $e1 ? [
+            'client_block_error_count' => $clientErrors->count(),
+            'extension_suspected_count' => $extension ? $clientErrors->count() : 0,
+            'network_failure_count' => $network->where('outcome', 'failed')->count() - $clientErrors->count(),
+            'no_correlated_transport_count' => count(array_filter($this->events, fn ($e) => ! $e['transport_count'])),
+        ] : [];
+
+        return $coverage + ComparativeMetrics::timing($this->attempts) + $blocking + [
             'run_status' => in_array($status, ['pending','running','completed','failed','cancelled'], true) ? $status : null,
             'started_at' => $run?->started_at?->toISOString(), 'finished_at' => $run?->finished_at?->toISOString(),
             'invocation_count' => $obs->where('layer', 'js_invocation')->where('resource_kind', 'event_transport')->count(),
@@ -318,6 +365,10 @@ final class ComparativeEvidence
                 }
             }
             $payload = $d->request_payload;
+            if (! $meta && ($key['consent_mode'] ?? null) === 'partial'
+                && (($payload || $previous?->http_status !== null) && ! Ga4ServerPayloadFactory::analyticsOnly($payload ?? []))) {
+                $this->errors[] = 'server_consent_payload';
+            }
             if ($payload) {
                 $sent = $meta ? ($payload['data'][0] ?? []) : ($payload['events'][0] ?? []);
                 $uuid = $meta ? ($sent['event_id'] ?? null) : ($sent['params']['testbed_event_id'] ?? null);
@@ -339,7 +390,7 @@ final class ComparativeEvidence
         return [
             'server_status' => in_array($status, ['pending','processing','failed','endpoint_accepted'], true) ? $status : null,
             'server_http_status' => $previous?->http_status,
-            'server_acknowledged' => $d && $d->provider === $key['provider'] && $this->identity['tracking_mode'] === 'server_augmented' ? $accepted : null,
+            'server_acknowledged' => $d && $d->provider === $key['provider'] && ComparativeProtocol::expectsServer($this->identity) ? $accepted : null,
             'attempt_count' => $d ? count($records) : null, 'retry_count' => $d ? $retries : null,
             'queue_wait_seconds' => $wait, 'last_attempt_ms' => $previous?->latency_ms,
             'total_attempt_ms' => $latencies ? array_sum($latencies) : null,
